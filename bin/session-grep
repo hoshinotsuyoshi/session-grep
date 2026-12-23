@@ -308,14 +308,12 @@ module SessionGrep
   # (a parent session file sorts before its subagents).
   # The sets are made with to_set and a block on purpose: when every Set in the program came from a
   # bare Set.new, Spinel before 5f01c67fc compiled Set.new to a version whose sets its GC freed while
-  # they were still in use (Session#terms broke under SPINEL_GC_STRESS=2).
-  # It takes the module (Claude or Codex), not a block: Spinel de0b4aeb3 compiled a method taking
-  # &block under one C name and its callers under another, and the generated C did not compile
-  def candidate_files(scans, matcher, mod)
+  # they were still in use (Session#terms broke under SPINEL_GC_STRESS=2)
+  def candidate_files(scans, matcher, &session_key)
     files = scans.keys
     per_term = matcher.terms.map { |t| files.select { |f| scans[f].terms.include?(t) } }
-    common = per_term.map { |fs| fs.to_set { |f| mod.session_id(f) } }.reduce(:&)
-    files.sort.select { |f| common.include?(mod.session_id(f)) }
+    common = per_term.map { |fs| fs.to_set(&session_key) }.reduce(:&)
+    files.sort.select { |f| common.include?(session_key.call(f)) }
   end
 
   # Add one file's judged lines to its session
@@ -719,7 +717,7 @@ module SessionGrep
       scans = {}
       unless opts[:list]
         scans = scan_files(files, matcher, opts, Claude)
-        files = candidate_files(scans, matcher, Claude)
+        files = candidate_files(scans, matcher) { |f| Claude.session_id(f) }
       end
       files = files.sort
       # A session's info is read from the parent's file when the session has one
@@ -744,7 +742,7 @@ module SessionGrep
       scans = {}
       unless opts[:list]
         scans = scan_files(files, matcher, opts, Codex)
-        files = candidate_files(scans, matcher, Codex)
+        files = candidate_files(scans, matcher) { |f| Codex.session_id(f) }
       end
       files = files.sort
       files.each do |path|

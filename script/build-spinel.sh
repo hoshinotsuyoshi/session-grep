@@ -19,9 +19,7 @@ git -c advice.detachedHead=false checkout --quiet "$sha"
 make deps
 # Spinel's make also builds its bundled sqlite3 extension when it finds libsqlite3, and that
 # extension needs a newer libsqlite3 than ubuntu-22.04 has (sqlite3_db_name, sqlite3_error_offset
-# are undefined there). session-grep doesn't use sqlite3, so tell make it isn't available.
-# src/codegen_call.c calls memmem, which glibc declares only under _GNU_SOURCE, and the compiler is
-# built with -Werror=implicit-function-declaration, so define it (COPT defaults to -O2)
-make -j"$(getconf _NPROCESSORS_ONLN)" SQLITE3_AVAILABLE=no COPT="-O2 -D_GNU_SOURCE"
-make install PREFIX="$prefix" SQLITE3_AVAILABLE=no COPT="-O2 -D_GNU_SOURCE"
+# are undefined there). session-grep doesn't use sqlite3, so tell make it isn't available
+make -j"$(getconf _NPROCESSORS_ONLN)" SQLITE3_AVAILABLE=no
+make install PREFIX="$prefix" SQLITE3_AVAILABLE=no
 "$prefix/bin/spinel" --version

@@ -364,7 +364,7 @@ class SessionGrepTest < Minitest::Test
     opts = { kinds: SessionGrep::VISIBLE_KINDS, ignore_case: false }
     scans = SessionGrep.scan_files(files, matcher, opts, SessionGrep::Claude)
     reversed = scans.keys.sort.reverse.to_h { |f| [f, scans[f]] }
-    found = SessionGrep.candidate_files(reversed, matcher, SessionGrep::Claude)
+    found = SessionGrep.candidate_files(reversed, matcher) { |f| SessionGrep::Claude.session_id(f) }
     assert_equal ["#{SID}.jsonl", "agent-afable-1.jsonl"], found.map { |f| File.basename(f) }
   end
 
