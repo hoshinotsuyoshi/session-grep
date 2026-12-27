@@ -165,6 +165,16 @@ module SessionGrep
     raise OptionParser::InvalidArgument, "can't parse time: #{str} (e.g. 3d, 12h, 2w, 2026-10-01)"
   end
 
+  def date_only?(str)
+    str.match?(/\A\d{4}-\d{2}-\d{2}\z/)
+  end
+
+  def next_midnight(time)
+    # Advance the calendar date in UTC, then construct midnight in local time.
+    tomorrow = Time.utc(time.year, time.month, time.day) + 86_400
+    Time.local(tomorrow.year, tomorrow.month, tomorrow.day)
+  end
+
   RG_CHUNK = 500
 
   # Run rg over files and yield (file, line) for each matching line. Called in chunks so the argument
@@ -443,6 +453,11 @@ module SessionGrep
       "#{session_dir}.jsonl"
     end
 
+    def metadata_path(path)
+      parent = parent_path(path)
+      parent && File.exist?(parent) ? parent : path
+    end
+
     def text_of(content)
       return content if content.is_a?(String)
       return "" unless content.is_a?(Array)
@@ -493,8 +508,9 @@ module SessionGrep
     end
 
     def classify_user_text(text)
-      return ["meta", text] if SessionGrep.starts_with_any?(text, CLAUDE_META_PREFIXES)
-      return ["hc", text] if SessionGrep.starts_with_any?(text, HC_PREFIXES)
+      unwrapped = text.sub(/\A\s*<pasted_content id="\d+">/, "")
+      return ["meta", text] if SessionGrep.starts_with_any?(unwrapped, CLAUDE_META_PREFIXES)
+      return ["hc", text] if SessionGrep.starts_with_any?(unwrapped, HC_PREFIXES)
 
       ["human", text]
     end
@@ -696,9 +712,12 @@ module SessionGrep
 
   # ---- Search -------------------------------------------------------------
 
-  def in_range?(path, since, until_t)
+  def in_range?(path, opts)
     m = File.mtime(path)
-    (since.nil? || m >= since) && (until_t.nil? || m <= until_t)
+    return false if opts[:since] && m < opts[:since]
+    return true unless opts[:until]
+
+    opts[:until_exclusive] ? m < opts[:until] : m <= opts[:until]
   end
 
   def excluded?(id, opts)
@@ -711,17 +730,19 @@ module SessionGrep
     matcher = Matcher.new(terms, ic)
 
     if opts[:tools].include?("claude")
-      files = Claude.files(opts[:claude_dir], opts[:cwd]).select { |f| in_range?(f, opts[:since], opts[:until]) }
+      files = Claude.files(opts[:claude_dir], opts[:cwd])
       files.reject! { |f| Claude.parent_path(f) } unless opts[:subagents]
       files.reject! { |f| excluded?(Claude.session_id(f), opts) }
+      if opts[:since] || opts[:until]
+        files.select! { |f| in_range?(Claude.metadata_path(f), opts) }
+      end
       scans = {}
       unless opts[:list]
         scans = scan_files(files, matcher, opts, Claude)
         files = candidate_files(scans, matcher) { |f| Claude.session_id(f) }
       end
       files = files.sort
-      # A session's info is read from the parent's file when the session has one
-      meta_paths = files.to_h { |f| [f, (parent = Claude.parent_path(f)) && File.exist?(parent) ? parent : f] }
+      meta_paths = files.to_h { |f| [f, Claude.metadata_path(f)] }
       titles = Claude.title_map(meta_paths.values.uniq)
       files.each do |path|
         id = Claude.session_id(path)
@@ -737,7 +758,7 @@ module SessionGrep
     end
 
     if opts[:tools].include?("codex")
-      files = Codex.files(opts[:codex_dir]).select { |f| in_range?(f, opts[:since], opts[:until]) }
+      files = Codex.files(opts[:codex_dir]).select { |f| in_range?(f, opts) }
       files.reject! { |f| excluded?(Codex.session_id(f), opts) }
       scans = {}
       unless opts[:list]
@@ -821,7 +842,16 @@ module SessionGrep
   # ---- --show: one session's messages in time order -----------------------
 
   def find_session_file(id, opts)
-    claude = Dir.glob(File.join(opts[:claude_dir], "*", "#{id}*.jsonl"))
+    claude = Claude.files(opts[:claude_dir], nil).filter_map do |path|
+      agent_id = Claude.agent_id(path)
+      if agent_id
+        next unless opts[:subagents] && agent_id.start_with?(id)
+
+        Claude.metadata_path(path)
+      elsif Claude.session_id(path).start_with?(id)
+        path
+      end
+    end.uniq
     codex = Codex.files(opts[:codex_dir]).select { |f| Codex.session_id(f).start_with?(id) }
     found = claude.map { |f| ["claude", f] } + codex.map { |f| ["codex", f] }
     raise "session not found: #{id}" if found.empty?
@@ -846,24 +876,50 @@ module SessionGrep
       io.puts "  resume: #{s.resume_command}"
       io.puts
     end
+    paths = [path]
+    if tool == "claude" && opts[:subagents] && !Claude.parent_path(path)
+      paths.concat(Dir.glob(File.join(path.delete_suffix(".jsonl"), "subagents", "*.jsonl")))
+    end
     prev = nil
-    File.foreach(path) do |line|
-      next if line.bytesize > 2_000_000
-
-      rec = parse_json(line)
-      next unless rec
-      next if tool == "codex" && rec["type"] == "event_msg"
-
-      kind, text = mod.classify(rec)
-      next unless opts[:kinds].include?(kind) && !text.to_s.strip.empty?
-
-      body = opts[:full] ? text.to_s : truncate(text, 400)
+    each_show_message(paths, mod, opts) do |msg|
       if opts[:json]
-        io.puts JSON.generate({ kind: kind, ts: rec["timestamp"], text: body })
+        record = { kind: msg.kind, ts: msg.ts, text: msg.text }
+        record[:agent_id] = msg.agent_id if msg.agent_id
+        io.puts JSON.generate(record)
       else
-        time, prev = stamp(rec["timestamp"], prev)
-        io.puts "[#{kind} #{time}] #{body}"
+        time, prev = stamp(msg.ts, prev)
+        who = msg.agent_id ? "#{msg.kind}@#{msg.agent_id}" : msg.kind
+        io.puts "[#{who} #{time}] #{msg.text}"
       end
+    end
+  end
+
+  def each_show_message(paths, mod, opts)
+    messages = []
+    merge = paths.size > 1
+    paths.each do |path|
+      agent_id = mod == Claude ? Claude.agent_id(path) : nil
+      File.foreach(path) do |line|
+        next if line.bytesize > 2_000_000
+
+        rec = parse_json(line)
+        next unless rec
+        next if mod == Codex && rec["type"] == "event_msg"
+
+        kind, text = mod.classify(rec)
+        next unless opts[:kinds].include?(kind) && !text.to_s.strip.empty?
+
+        body = opts[:full] ? text.to_s : truncate(text, 400)
+        msg = Hit.new(kind: kind, ts: rec["timestamp"], text: body, agent_id: agent_id)
+        if merge
+          messages << msg
+        else
+          yield msg
+        end
+      end
+    end
+    messages.each_with_index.sort_by { |msg, i| [parse_ts(msg.ts) || Time.at(0), i] }.each do |msg, _|
+      yield msg
     end
   end
 
@@ -903,12 +959,16 @@ module SessionGrep
            "Only sessions whose cwd contains SUBSTR (e.g. example-org).",
            "Matched against the cwd the session started in, so sessions started elsewhere are not included") { |v| opts[:cwd] = v }
       o.on("--since TIME", "Only logs updated at or after TIME (3d, 12h, 2w, 2026-10-01)") { |v| opts[:since] = parse_time(v) }
-      o.on("--until TIME", "Only logs updated at or before TIME") { |v| opts[:until] = parse_time(v) }
+      o.on("--until TIME", "Only logs updated at or before TIME (dates include the whole day)") do |v|
+        time = parse_time(v)
+        opts[:until_exclusive] = date_only?(v)
+        opts[:until] = opts[:until_exclusive] ? next_midnight(time) : time
+      end
       o.on("-i", "--ignore-case", "Ignore case") { opts[:ignore_case] = true }
       o.on("--all", "Also show matches in tool input/output, thinking, and meta (skill list, AGENTS.md, etc.)") do
         opts[:kinds] = ALL_KINDS.dup
       end
-      o.on("--no-subagents", "Leave out matches in subagent logs") { opts[:subagents] = false }
+      o.on("--no-subagents", "Leave out subagent logs") { opts[:subagents] = false }
       o.on("--exclude-session ID", "Exclude this session (prefix match, repeatable; use it for your own codex session)") do |v|
         opts[:exclude] << v
       end
@@ -917,7 +977,7 @@ module SessionGrep
       o.on("--hits N", Integer, "Matching lines shown per session (default 3; --json prints all)") { |v| opts[:max_hits] = v }
       o.on("--json", "Print JSON Lines (one session per line)") { opts[:json] = true }
       o.on("--list", "List sessions (no WORD) in the --cwd / --since / --until range") { opts[:list] = true }
-      o.on("--show ID","Print one session's messages in time order (ID is a prefix)") { |v| opts[:show] = v }
+      o.on("--show ID", "Print one session's messages in time order (session or agent ID prefix)") { |v| opts[:show] = v }
       o.on("--full", "With --show, don't truncate messages") { opts[:full] = true }
       o.on("--claude-dir DIR", "Default: ~/.claude/projects") { |v| opts[:claude_dir] = v }
       o.on("--codex-dir DIR", "Default: ~/.codex") { |v| opts[:codex_dir] = v }

@@ -157,6 +157,26 @@ class SessionGrepTest < Minitest::Test
     assert_equal ["hc"], list.first["hits"].map { |h| h["kind"] }
   end
 
+  def test_pasted_hc_messages_are_skipped_as_first_prompt
+    sid = "77777777-7777-7777-7777-777777777777"
+    proj = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"))
+    report = "<pasted_content id=\"12\">\n<hc from=\"t1 example\">\nplum report\n</hc>\n</pasted_content>"
+    write_jsonl(File.join(proj, "#{sid}.jsonl"), [
+      user(CWD_B, sid, report, "2026-10-07T00:00:01Z"),
+      user(CWD_B, sid, [{ type: "text", text: report }], "2026-10-07T00:00:02Z"),
+      user(CWD_B, sid, "<pasted_content id=\"13\">\nplum question\n</pasted_content>", "2026-10-07T00:00:03Z")
+    ])
+
+    rows, err, status = json_cli("--show", sid)
+    assert status.success?, err
+    assert_includes rows.first["first_prompt"], "plum question"
+    assert_equal %w[hc hc human], rows.drop(1).map { |row| row["kind"] }
+    list, err, status = json_cli("plum")
+    assert status.success?, err
+    assert_equal rows.first["first_prompt"], list.first["first_prompt"]
+    assert_equal %w[hc hc human], list.first["hits"].map { |hit| hit["kind"] }
+  end
+
   # In a session moved to the desktop app, human input is an array with a system-reminder text block in front
   def test_system_reminder_block_before_human_text_is_meta
     sid = "55555555-5555-5555-5555-555555555555"
@@ -234,6 +254,35 @@ class SessionGrepTest < Minitest::Test
     assert_empty list
     list, = json_cli("banana", "--since", "11d")
     assert_equal 2, list.size
+  end
+
+  def test_subagent_time_filters_use_parent_mtime
+    proj = File.join(@claude, CWD_A.gsub(/[^A-Za-z0-9]/, "-"))
+    parent = File.join(proj, "#{SID}.jsonl")
+    child = File.join(proj, SID, "subagents", "agent-afable-1.jsonl")
+    old = Time.iso8601("2026-12-10T12:00:00+09:00")
+    recent = Time.iso8601("2026-12-20T23:59:59.500+09:00")
+    File.utime(recent, recent, parent)
+    File.utime(old, old, child)
+
+    list, err, status = json_cli("cherry", "durian", "--since", "2026-12-18", "--until", "2026-12-20")
+    assert status.success?, err
+    assert_equal [SID], list.map { |session| session["session_id"] }
+    assert_equal %w[hc human], list.first["hits"].map { |hit| hit["kind"] }
+
+    list, _, status = json_cli("durian", "--until", "2026-12-20T23:59:59+09:00")
+    assert_equal 1, status.exitstatus
+    assert_empty list
+
+    midnight = Time.iso8601("2026-12-21T00:00:00+09:00")
+    File.utime(midnight, midnight, parent)
+    list, _, status = json_cli("durian", "--until", "2026-12-20")
+    assert_equal 1, status.exitstatus
+    assert_empty list
+
+    list, err, status = json_cli("durian", "--until", "2026-12-21T00:00:00+09:00")
+    assert status.success?, err
+    assert_equal [SID], list.map { |session| session["session_id"] }
   end
 
   def test_ignore_case
@@ -339,6 +388,29 @@ class SessionGrepTest < Minitest::Test
     head = JSON.parse(out.lines.first)
     assert_equal "2026-10-01T00:02:00Z", head["last_message_at"]
     refute_nil head["updated_at"]
+  end
+
+  def test_show_merges_subagent_messages_and_resolves_agent_prefix
+    opts = ["--show", SID[0, 8]]
+    rows, err, status = json_cli(*opts)
+    assert status.success?, err
+    assert_equal SID, rows.first["session_id"]
+    messages = rows.drop(1)
+    assert_equal ["<hc from=\"t1 lead\">cherry を調べて", "durian をレビューして", "elder を確認", "elder の結果をまとめました"],
+                 messages.last(4).map { |row| row["text"] }
+    assert_equal [nil, "afable-1", "afable-1", nil], messages.last(4).map { |row| row["agent_id"] }
+
+    by_agent, err, status = json_cli("--show", "afab")
+    assert status.success?, err
+    assert_equal rows, by_agent
+
+    out, err, status = run_cli(*opts)
+    assert status.success?, err
+    assert_match(/\[agent@afable-1 [^\]]+\] elder を確認/, out)
+
+    parent_only, err, status = json_cli(*opts, "--no-subagents")
+    assert status.success?, err
+    assert_equal rows.reject { |row| row.key?("agent_id") }, parent_only
   end
 
   # A matching line whose date differs from the previous line shows "MM-DD HH:MM"

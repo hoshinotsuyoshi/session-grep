@@ -19,7 +19,7 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
 
 - Words are fixed strings, not regular expressions. `-i` ignores case. Multiple words are ANDed (every word appears somewhere in the session's shown messages, not necessarily on the same line). Non-ASCII words such as Japanese work the same way.
 - `--repo` / `--cwd`: only sessions whose cwd contains the string. Default is all repos. It matches the cwd the session started in, so a session started in another repo's cwd that touched, say, dotfiles is missed by `--repo dotfiles`. To avoid missing it, search by words without narrowing.
-- `--since` / `--until`: filter by the log's mtime (`3d`, `12h`, `2w`, `2026-10-01`). Common words can take a few seconds across all logs, so narrow by time or repo.
+- `--since` / `--until`: filter by the log's modification time (`3d`, `12h`, `2w`, `2026-10-01`). Claude subagent matches use the parent log's modification time when available. A date-only `--until` includes the whole local day. Common words can take a few seconds across all logs, so narrow by time or repo.
 - `--tool claude|codex`: only one of them.
 - `--limit N`: the newest N sessions.
 - Order: sessions are oldest first by their last message (human / hc / agent), newest at the bottom. The heading time is that time too; if the log was updated later, `(log 16:10)` is added. Matching messages are in time order within a session.
@@ -28,6 +28,7 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
 
 ## Calling it from an agent
 
+- For the newest results, use `--limit N` for sessions or `tail` for output lines. `head` keeps the oldest results.
 - Give at least one word. `--repo` / `--since` alone is a usage error: exit 2, one line on stderr, nothing on stdout. To see what happened in a directory without a word, use `--list` (below).
 - Exit status: 0 = found, 1 = nothing found, 2 = usage error. Check it, or use `2>&1`. Don't add `2>/dev/null`: with it, a usage error or a broken jq filter looks the same as "no sessions found".
 - `--json` prints JSON Lines: one object per line, not an array. Read it with `jq -r '.session_id'`, not `.[]`. One line looks like this (`hits` shortened):
@@ -43,7 +44,7 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
   session-grep 482 example-app --since 3w --json | jq -r '.hits[] | select(.kind == "human") | .text'
   ```
 
-- `--show ID --json`: the first line is the session (the same keys as a search result, without `hits` and `hit_counts`), and each following line is one message `{kind, ts, text}`.
+- `--show ID --json`: the first line is the session (the same keys as a search result, without `hits` and `hit_counts`), and each following line is one message `{kind, ts, text}` with `agent_id` on Claude subagent messages. A Claude subagent ID prefix opens its parent session's transcript. Use `--no-subagents` to show the parent log alone.
 - `--list --cwd DIR --since 7d [--json]`: the sessions in that directory and period, newest at the bottom, without searching for a word (`hits` is empty). Use it to see recent work in a clone before reusing it. `--list` needs `--cwd`, `--since` or `--until`.
 
 ## Choosing words
