@@ -186,7 +186,7 @@ module SessionGrep
     while i < files.size
       chunk = files[i, RG_CHUNK]
       i += RG_CHUNK
-      args = ["rg", "-F", "-H", "--null", "--no-messages"]
+      args = ["rg", "--no-config", "-F", "-H", "--null", "--no-messages"]
       args << "-i" if ignore_case
       patterns.each { |p| args << "-e" << p }
       args << "--"
@@ -211,7 +211,7 @@ module SessionGrep
     while i < files.size
       chunk = files[i, RG_CHUNK]
       i += RG_CHUNK
-      args = ["rg", "-l", "-F", "--no-messages"]
+      args = ["rg", "--no-config", "-l", "-F", "--no-messages"]
       args << "-i" if ignore_case
       args += ["-e", term, "--"] + chunk
       out = IO.popen(args, "rb", &:read)
@@ -842,18 +842,24 @@ module SessionGrep
   # ---- --show: one session's messages in time order -----------------------
 
   def find_session_file(id, opts)
-    claude = Claude.files(opts[:claude_dir], nil).filter_map do |path|
-      agent_id = Claude.agent_id(path)
-      if agent_id
-        next unless opts[:subagents] && agent_id.start_with?(id)
+    found = []
+    if opts[:tools].include?("claude")
+      claude = Claude.files(opts[:claude_dir], nil).filter_map do |path|
+        agent_id = Claude.agent_id(path)
+        if agent_id
+          next unless opts[:subagents] && agent_id.start_with?(id)
 
-        Claude.metadata_path(path)
-      elsif Claude.session_id(path).start_with?(id)
-        path
-      end
-    end.uniq
-    codex = Codex.files(opts[:codex_dir]).select { |f| Codex.session_id(f).start_with?(id) }
-    found = claude.map { |f| ["claude", f] } + codex.map { |f| ["codex", f] }
+          Claude.metadata_path(path)
+        elsif Claude.session_id(path).start_with?(id)
+          path
+        end
+      end.uniq
+      found.concat(claude.map { |f| ["claude", f] })
+    end
+    if opts[:tools].include?("codex")
+      codex = Codex.files(opts[:codex_dir]).select { |f| Codex.session_id(f).start_with?(id) }
+      found.concat(codex.map { |f| ["codex", f] })
+    end
     raise "session not found: #{id}" if found.empty?
     raise "id matches more than one session; give a longer prefix: #{found.map(&:last).join(' ')}" if found.size > 1
 

@@ -157,6 +157,18 @@ class SessionGrepTest < Minitest::Test
     assert_equal ["hc"], list.first["hits"].map { |h| h["kind"] }
   end
 
+  def test_search_ignores_ripgrep_configuration
+    config = File.join(@dir, "ripgreprc")
+    File.write(config, "--line-regexp\n")
+
+    list, err, status = json_cli("cherry", "durian", "--tool", "claude",
+                                 env: { "RIPGREP_CONFIG_PATH" => config })
+    assert status.success?, err
+    assert_equal [SID], list.map { |session| session["session_id"] }
+    assert_equal %w[hc human], list.first["hits"].map { |hit| hit["kind"] }
+    assert_equal "banana 対応", list.first["title"]
+  end
+
   def test_pasted_hc_messages_are_skipped_as_first_prompt
     sid = "77777777-7777-7777-7777-777777777777"
     proj = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"))
@@ -411,6 +423,31 @@ class SessionGrepTest < Minitest::Test
     parent_only, err, status = json_cli(*opts, "--no-subagents")
     assert status.success?, err
     assert_equal rows.reject { |row| row.key?("agent_id") }, parent_only
+  end
+
+  def test_show_limits_id_resolution_to_the_selected_tool
+    prefix = CODEX_ID[0, 8]
+    claude_id = "#{prefix}-0000-4000-8000-000000000000"
+    project = CWD_A.gsub(/[^A-Za-z0-9]/, "-")
+    write_jsonl(File.join(@claude, project, "#{claude_id}.jsonl"), [
+      user(CWD_A, claude_id, "example prompt", "2026-10-01T00:00:01Z")
+    ])
+
+    out, err, status = run_cli("--tool", "all", "--show", prefix)
+    assert_equal 2, status.exitstatus
+    assert_empty out
+    assert_includes err, "id matches more than one session"
+
+    { "claude" => claude_id, "codex" => CODEX_ID }.each do |tool, id|
+      rows, err, status = json_cli("--tool", tool, "--show", prefix)
+      assert status.success?, err
+      assert_equal [tool, id], rows.first.values_at("tool", "session_id")
+    end
+
+    out, err, status = run_cli("--tool", "claude", "--show", CODEX_ID)
+    assert_equal 2, status.exitstatus
+    assert_empty out
+    assert_includes err, "session not found"
   end
 
   # A matching line whose date differs from the previous line shows "MM-DD HH:MM"
