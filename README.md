@@ -10,7 +10,7 @@ It answers "which session was that conversation in?". It also works as a Claude 
 - By default it looks only at human input, agent replies, and messages between agents. Tool input/output and thinking are only counted (`--all` shows them too)
 - Narrow with `--repo` (substring of the cwd), `--since` / `--until`, and `--tool claude|codex`
 - `--json` prints JSON Lines, one session per line (for agents)
-- `--show <id>` prints one session's messages in time order
+- `--show <id>` prints one session's messages in time order (it takes no word; pipe `--show <id> --full` to `grep` to filter)
 - `--list` prints the sessions in a directory or period without a word (`hits` is empty)
 - Subagent logs are merged into their parent session (a codex subagent's into the root thread of its conversation, so `codex resume` gets the id it accepts). Lines a fork (`/branch`, `/fork`) copies into a new session keep their `uuid`: they count toward the AND in the fork, but are shown and counted in one session only, with `(also in <id>)` naming the other
 - The session doing the search (`$CLAUDE_CODE_SESSION_ID`, or codex's `$CODEX_THREAD_ID` / `$CODEX_SESSION_ID`) is excluded by default

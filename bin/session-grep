@@ -1428,6 +1428,7 @@ module SessionGrep
         - Times are "HH:MM", or "MM-DD HH:MM" when the date differs from the previous line
         - The session running the search ($CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, $CODEX_SESSION_ID) is excluded by default
         - --list lists the sessions in a --cwd / --since range without a WORD (hits are empty)
+        - --show prints one whole session and takes no WORD (pipe --show ID --full to grep to filter)
         - Exit status: 0 = found, 1 = nothing found, 2 = usage error (one line on stderr)
         - When nothing is found, stderr may say why (not with --json): a word found only in the cwd,
           or prompts in ~/.claude/history.jsonl from sessions whose logs were deleted
@@ -1482,6 +1483,8 @@ module SessionGrep
   def main(argv)
     opts, = parse_args(argv)
     if opts[:show]
+      # --show prints the whole session; a WORD would be silently ignored
+      raise "--show takes no WORD; pipe --show ID --full to grep, or drop --show to search" unless opts[:terms].empty?
       show(opts[:show], opts)
       return 0
     end

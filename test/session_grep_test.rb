@@ -437,6 +437,18 @@ class SessionGrepTest < Minitest::Test
     assert_empty out
   end
 
+  # --show prints the whole session, so a WORD with it is a usage error instead of being ignored
+  def test_show_rejects_words
+    [["--show", CODEX_ID[0, 8], "banana"], ["--show", CODEX_ID[0, 8], "-e", "banana"],
+     ["banana", "--show", CODEX_ID[0, 8], "--json"]].each do |args|
+      out, err, status = run_cli(*args)
+      assert_equal 2, status.exitstatus, args.inspect
+      assert_equal 1, err.lines.size, args.inspect
+      assert_match(/^session-grep: --show takes no WORD/, err)
+      assert_empty out
+    end
+  end
+
   def test_list_nothing_found_is_exit_1
     out, _, status = run_cli("--list", "--cwd", "nope", "--since", "1d")
     assert_equal 1, status.exitstatus

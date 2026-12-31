@@ -44,7 +44,7 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
   session-grep 482 example-app --since 3w --json | jq -r '.hits[] | select(.kind == "human") | .text'
   ```
 
-- `--show ID --json`: the first line is the session (the same keys as a search result, without `hits` and `hit_counts`), and each following line is one message `{kind, ts, text}` with `agent_id` on Claude subagent messages. A Claude subagent ID prefix opens its parent session's transcript. A codex root thread or subagent ID opens the whole conversation, with subagent messages carrying `agent_id`. Use `--no-subagents` to show one log alone.
+- `--show ID --json`: the first line is the session (the same keys as a search result, without `hits` and `hit_counts`), and each following line is one message `{kind, ts, text}` with `agent_id` on Claude subagent messages. A Claude subagent ID prefix opens its parent session's transcript. A codex root thread or subagent ID opens the whole conversation, with subagent messages carrying `agent_id`. Use `--no-subagents` to show one log alone. `--show` takes no word (a word is a usage error, exit 2); to find a word inside one session, pipe `--show ID --full` into `grep` (without `--full`, long messages are cut and a word past the cut is missed).
 - `--list --cwd DIR --since 7d [--json]`: the sessions in that directory and period, newest at the bottom, without searching for a word (`hits` is empty). Use it to see recent work in a clone before reusing it. `--list` needs `--cwd`, `--since` or `--until`.
 
 ## Choosing words
