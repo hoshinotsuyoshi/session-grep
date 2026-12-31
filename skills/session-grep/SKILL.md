@@ -24,7 +24,7 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
 - `--limit N`: the newest N sessions.
 - Order: sessions are oldest first by their last message (human / hc / agent), newest at the bottom. The heading time is that time too; if the log was updated later, `(log 16:10)` is added. Matching messages are in time order within a session.
 - Times are `HH:MM`. A line whose date differs from the heading or the previous line shows `MM-DD HH:MM`.
-- The session doing the search (`$CLAUDE_CODE_SESSION_ID`) is excluded by default (`--include-self` shows it). When calling from codex, or to exclude other sessions, use `--exclude-session <id prefix>`.
+- The session doing the search (`$CLAUDE_CODE_SESSION_ID`, or from codex `$CODEX_THREAD_ID` and the root thread `$CODEX_SESSION_ID`) is excluded by default (`--include-self` shows it). To exclude other sessions, use `--exclude-session <id prefix>`.
 
 ## Calling it from an agent
 
@@ -44,7 +44,7 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
   session-grep 482 example-app --since 3w --json | jq -r '.hits[] | select(.kind == "human") | .text'
   ```
 
-- `--show ID --json`: the first line is the session (the same keys as a search result, without `hits` and `hit_counts`), and each following line is one message `{kind, ts, text}` with `agent_id` on Claude subagent messages. A Claude subagent ID prefix opens its parent session's transcript. Use `--no-subagents` to show the parent log alone.
+- `--show ID --json`: the first line is the session (the same keys as a search result, without `hits` and `hit_counts`), and each following line is one message `{kind, ts, text}` with `agent_id` on Claude subagent messages. A Claude subagent ID prefix opens its parent session's transcript. A codex root thread or subagent ID opens the whole conversation, with subagent messages carrying `agent_id`. Use `--no-subagents` to show one log alone.
 - `--list --cwd DIR --since 7d [--json]`: the sessions in that directory and period, newest at the bottom, without searching for a word (`hits` is empty). Use it to see recent work in a clone before reusing it. `--list` needs `--cwd`, `--since` or `--until`.
 
 ## Choosing words
@@ -71,7 +71,7 @@ Sessions with no match in `human` / `hc` / `agent` are not shown. Skill names an
 
 A session forked in Claude (`/branch`, `/fork`) holds copies of the original's lines with the same `uuid` (`/branch` also marks them with `forkedFrom` and `fork of: <original id>` is shown). A copied line counts toward the AND in the fork, so a word from before the fork and one from after it find the fork. Each line is shown once: in the original when both sessions are listed, followed by `(also in <other id>)` (`also_in` in JSON). `/fork` doesn't mark its copies, so there the line may be shown in the fork instead. If the original is not listed (deleted, filtered out, or excluded), the fork shows the copies.
 
-Matches in subagent logs (Claude's `<session>/subagents/`) are merged into the parent session with an `agent_id` (`--no-subagents` leaves them out). codex review subagent sessions are included by default.
+Matches in subagent logs (Claude's `<session>/subagents/`) are merged into the parent session with an `agent_id` (`--no-subagents` leaves them out). A codex subagent writes its own rollout file; its matches are merged into the root thread of the conversation (from `session_id` / `parent_thread_id` in its `session_meta`) with the subagent's thread id as `agent_id`, and `subagents` lists those ids. The conversation's `last_message_at` includes its subagents' messages. A codex subagent that starts with a copy of its parent's history has those messages counted again (they can appear twice). An older codex subagent log that doesn't name its parent (such as a review subagent) stays a session of its own, marked `codex:<kind>` in `subagents`.
 
 ## Main JSON keys
 

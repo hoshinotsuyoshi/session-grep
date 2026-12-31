@@ -12,8 +12,8 @@ It answers "which session was that conversation in?". It also works as a Claude 
 - `--json` prints JSON Lines, one session per line (for agents)
 - `--show <id>` prints one session's messages in time order
 - `--list` prints the sessions in a directory or period without a word (`hits` is empty)
-- Subagent logs are merged into their parent session. Lines a fork (`/branch`, `/fork`) copies into a new session keep their `uuid`: they count toward the AND in the fork, but are shown and counted in one session only, with `(also in <id>)` naming the other
-- The session doing the search (`$CLAUDE_CODE_SESSION_ID`) is excluded by default
+- Subagent logs are merged into their parent session (a codex subagent's into the root thread of its conversation, so `codex resume` gets the id it accepts). Lines a fork (`/branch`, `/fork`) copies into a new session keep their `uuid`: they count toward the AND in the fork, but are shown and counted in one session only, with `(also in <id>)` naming the other
+- The session doing the search (`$CLAUDE_CODE_SESSION_ID`, or codex's `$CODEX_THREAD_ID` / `$CODEX_SESSION_ID`) is excluded by default
 - Any language works: words are matched as plain strings, so Japanese and other non-ASCII words work the same as English
 
 ## Requirements

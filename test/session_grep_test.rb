@@ -124,7 +124,8 @@ class SessionGrepTest < Minitest::Test
   # Tests that call SessionGrep methods directly still exercise the Ruby script
   def run_cli(*args, env: {})
     env = { "SESSION_GREP_CLAUDE_DIR" => @claude, "SESSION_GREP_CODEX_DIR" => @codex,
-            "TZ" => "Asia/Tokyo", "CLAUDE_CODE_SESSION_ID" => "" }.merge(env)
+            "TZ" => "Asia/Tokyo", "CLAUDE_CODE_SESSION_ID" => "", "CODEX_THREAD_ID" => "",
+            "CODEX_SESSION_ID" => "" }.merge(env)
     Open3.capture3(env, *CLI, *args)
   end
 
@@ -1089,6 +1090,158 @@ class SessionGrepTest < Minitest::Test
     s = list.find { |x| x["session_id"] == id }
     assert_equal({ "human" => 1, "agent" => 1, "meta" => 1 }, s["hit_counts"])
     assert_equal %w[human agent], s["hits"].map { |h| h["kind"] }
+  end
+
+  # A codex log: session_meta (with extra payload keys) and then messages of [role, text, time?]
+  def write_codex(id, day, meta, messages)
+    path = File.join(@codex, "sessions", "2026", "10", day, "rollout-2026-10-#{day}T10-00-00-#{id}.jsonl")
+    ts = "2026-10-#{day}T01:00:00Z"
+    write_jsonl(path, [
+      { type: "session_meta", timestamp: ts,
+        payload: { id: id, cwd: CWD_A, timestamp: ts, git: { branch: "feat/x" } }.merge(meta) }
+    ] + messages.map do |role, text, at|
+      { type: "response_item", timestamp: at || ts,
+        payload: { type: "message", role: role, content: [{ type: "input_text", text: text }] } }
+    end)
+    path
+  end
+
+  CODEX_CHILD = "019a0000-aaaa-7bbb-8ccc-000000000001"
+  CODEX_GRANDCHILD = "019a0000-aaaa-7bbb-8ccc-000000000002"
+
+  # A codex subagent (its own rollout file) is merged into the root thread of its conversation:
+  # one session, resumed with the root's id, child hits carry the child's id as agent_id
+  def test_codex_subagent_is_grouped_into_root
+    write_codex(CODEX_CHILD, "03", { session_id: CODEX_ID, parent_thread_id: CODEX_ID,
+                                     source: { subagent: { thread_spawn: { parent_thread_id: CODEX_ID, depth: 1 } } } },
+                [["user", "kiwi を調べて"], ["assistant", "kiwi は 2 件"]])
+    list, = json_cli("kiwi", "--tool", "codex")
+    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+    s = list.first
+    assert_equal "cd #{CWD_A} && codex resume #{CODEX_ID}", s["resume"]
+    assert_equal "banana レビュー", s["title"]
+    assert_equal "PR の banana をレビューして", s["first_prompt"]
+    assert_equal [CODEX_CHILD, CODEX_CHILD], s["hits"].map { |h| h["agent_id"] }
+    assert_equal [CODEX_CHILD], s["subagents"]
+    # A word of the parent ANDed with a word of the child
+    list, = json_cli("-e", "banana", "-e", "kiwi", "--tool", "codex")
+    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+    list, _, status = json_cli("kiwi", "--tool", "codex", "--no-subagents")
+    assert_empty list
+    assert_equal 1, status.exitstatus
+    list, = json_cli("--list", "--since", "1d", "--tool", "codex")
+    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+    # --show of the root finds the child even when its log name sorts before the root's
+    out, = json_cli("--show", CODEX_ID)
+    assert_equal [CODEX_CHILD], out.drop(1).select { |m| m["text"] == "kiwi を調べて" }.map { |m| m["agent_id"] }
+  end
+
+  # Older children name only their parent (no session_id): a grandchild follows the chain to the root
+  def test_codex_grandchild_follows_parent_ids
+    write_codex(CODEX_CHILD, "03", { source: { subagent: { thread_spawn: { parent_thread_id: CODEX_ID, depth: 1 } } } },
+                [["user", "kiwi を調べて"]])
+    write_codex(CODEX_GRANDCHILD, "04", { parent_thread_id: CODEX_CHILD,
+                                          source: { subagent: { thread_spawn: { parent_thread_id: CODEX_CHILD, depth: 2 } } } },
+                [["user", "mango を調べて"]])
+    list, = json_cli("-e", "kiwi", "-e", "mango", "--tool", "codex")
+    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+    assert_equal [CODEX_CHILD, CODEX_GRANDCHILD], list.first["subagents"]
+  end
+
+  # Messages a child copied from its parent's history are counted again (not told apart yet)
+  def test_codex_child_copied_history_is_counted_again
+    write_codex(CODEX_CHILD, "03", { session_id: CODEX_ID, parent_thread_id: CODEX_ID,
+                                     source: { subagent: { thread_spawn: { parent_thread_id: CODEX_ID, depth: 1 } } } },
+                [["user", "PR の banana をレビューして"], ["assistant", "banana に問題はありません"],
+                 ["user", "banana の追加の確認"]])
+    list, = json_cli("banana", "--tool", "codex")
+    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+    s = list.first
+    assert_equal 3, s["hit_counts"]["human"]
+    assert_equal 2, s["hit_counts"]["agent"]
+  end
+
+  # A subagent with no parent id (an older review subagent) stays a session of its own
+  def test_codex_subagent_without_parent_stays_separate
+    write_codex(CODEX_CHILD, "03", { source: { subagent: "review" } }, [["user", "kiwi をレビュー"]])
+    list, = json_cli("kiwi", "--tool", "codex")
+    assert_equal [CODEX_CHILD], list.map { |s| s["session_id"] }
+    assert_empty json_cli("kiwi", "--tool", "codex", "--no-subagents").first
+  end
+
+  # Searching from codex excludes its own conversation ($CODEX_THREAD_ID, and $CODEX_SESSION_ID for
+  # the root thread, which also drops the root's subagents)
+  def test_excludes_own_codex_session
+    write_codex(CODEX_CHILD, "03", { session_id: CODEX_ID, parent_thread_id: CODEX_ID,
+                                     source: { subagent: { thread_spawn: { parent_thread_id: CODEX_ID, depth: 1 } } } },
+                [["user", "kiwi を調べて"]])
+    list, = json_cli("banana", "--tool", "codex", env: { "CODEX_THREAD_ID" => CODEX_ID })
+    assert_empty list
+    list, = json_cli("kiwi", "--tool", "codex", env: { "CODEX_THREAD_ID" => CODEX_CHILD, "CODEX_SESSION_ID" => CODEX_ID })
+    assert_empty list
+    list, = json_cli("kiwi", "--tool", "codex", "--include-self", env: { "CODEX_SESSION_ID" => CODEX_ID })
+    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+  end
+
+  CODEX_SIBLING = "019a0000-aaaa-7bbb-8ccc-000000000003"
+
+  def spawn_meta(parent)
+    { session_id: CODEX_ID, parent_thread_id: parent,
+      source: { subagent: { thread_spawn: { parent_thread_id: parent, depth: 1 } } } }
+  end
+
+  # Two sibling subagents saying the same thing are both counted
+  def test_codex_sibling_subagents_with_the_same_text_are_both_counted
+    write_codex(CODEX_CHILD, "04", spawn_meta(CODEX_ID), [["assistant", "kiwi は問題ありません"]])
+    write_codex(CODEX_SIBLING, "04", spawn_meta(CODEX_ID), [["assistant", "kiwi は問題ありません"]])
+    list, = json_cli("kiwi", "--tool", "codex")
+    s = list.first
+    assert_equal 2, s["hit_counts"]["agent"]
+    assert_equal [CODEX_CHILD, CODEX_SIBLING], s["hits"].map { |h| h["agent_id"] }.sort
+  end
+
+  # The last message of a subagent counts as the conversation's last message
+  def test_codex_last_message_includes_subagents
+    write_codex(CODEX_CHILD, "04", spawn_meta(CODEX_ID), [["assistant", "kiwi は 2 件"]])
+    s = json_cli("banana", "--tool", "codex").first.first
+    assert_equal "2026-10-04T01:00:00Z", s["last_message_at"]
+    s = json_cli("banana", "--tool", "codex", "--no-subagents").first.first
+    assert_equal "2026-10-03T01:00:00Z", s["last_message_at"]
+    s = json_cli("banana", "--tool", "codex", "--exclude-session", CODEX_CHILD).first.first
+    assert_equal "2026-10-03T01:00:00Z", s["last_message_at"]
+  end
+
+  # --show with the root id (or a subagent's id) prints the subagents' messages too
+  def test_show_merges_codex_subagents
+    write_codex(CODEX_CHILD, "04", spawn_meta(CODEX_ID),
+                [["user", "PR の banana をレビューして"], ["assistant", "kiwi は 2 件"]])
+    out, = json_cli("--show", CODEX_ID)
+    assert_equal CODEX_ID, out.first["session_id"]
+    msgs = out.drop(1)
+    assert_equal CODEX_CHILD, msgs.find { |m| m["text"] == "kiwi は 2 件" }["agent_id"]
+    out, = json_cli("--show", CODEX_CHILD)
+    assert_equal CODEX_ID, out.first["session_id"]
+    assert_equal msgs, out.drop(1)
+    out, = json_cli("--show", CODEX_ID, "--no-subagents")
+    refute(out.drop(1).any? { |m| m["text"] == "kiwi は 2 件" })
+  end
+
+  # With the root's log gone, the root id from a search still opens the conversation (its subagents)
+  def test_show_codex_conversation_without_the_root_log
+    root = "019a0000-ffff-7bbb-8ccc-dddddddddddd"
+    child = "019b0000-aaaa-7bbb-8ccc-000000000001" # shares no prefix with CODEX_ID
+    write_codex(child, "04", spawn_meta(root).merge(session_id: root), [["user", "plum を調べて"]])
+    assert_equal [root], json_cli("plum", "--tool", "codex").first.map { |s| s["session_id"] }
+    [root, child].each do |id|
+      out, _, status = json_cli("--show", id)
+      assert_equal 0, status.exitstatus, id
+      assert_equal root, out.first["session_id"]
+      assert_equal [child], out.drop(1).map { |m| m["agent_id"] }
+    end
+    # A prefix of both this conversation and CODEX_ID's is ambiguous
+    _, err, status = run_cli("--show", "019a0000")
+    assert_equal 2, status.exitstatus
+    assert_match(/more than one session/, err)
   end
 
   # With several words, only the files of sessions that have every word are read line by line (a

@@ -152,6 +152,7 @@ module SyntheticLogs
 
   def codex_sessions(rng, root, count)
     index = []
+    parents = []
     count.times do |i|
       id = uuid(rng)
       start = BASE + rng.rand(0..(60 * 86_400))
@@ -162,9 +163,38 @@ module SyntheticLogs
       records, last = codex_records(rng, id, cwd, start, terms)
       write(File.join(root, "sessions", day, name), records, last)
       index << { id: id, thread_name: sentence(rng, terms, 2, 5) }
+      parents << [id, cwd, last, records] if i % 4 == 1
     end
+    codex_subagents(Random.new(rng.rand(1 << 30)), root, parents)
     FileUtils.mkdir_p(root)
     File.write(File.join(root, "session_index.jsonl"), index.map { |r| JSON.generate(r) }.join("\n") + "\n")
+  end
+
+  # Subagent logs of some sessions: their own rollout files, named after the parent's by session_id /
+  # parent_thread_id (or only thread_spawn's parent for a grandchild), starting with a copy of part of
+  # the parent's history. Drawn from their own Random so the other sessions stay the same
+  def codex_subagents(rng, root, parents)
+    parents.each do |parent_id, cwd, parent_last, parent_records|
+      above = parent_id
+      2.times do |depth|
+        id = uuid(rng)
+        start = parent_last - rng.rand(60..3600)
+        meta = { id: id, cwd: cwd, timestamp: ts(start), git: { branch: "feat/x" },
+                 source: { subagent: { thread_spawn: { parent_thread_id: above, depth: depth + 1 } } } }
+        meta.merge!(session_id: parent_id, parent_thread_id: above) if depth.zero?
+        terms = terms_for(rng)
+        t = start
+        records = [{ type: "session_meta", timestamp: ts(t), payload: meta }] +
+                  parent_records[1, rng.rand(5..20)]
+        rng.rand(10..40).times do
+          t += rng.rand(1..60)
+          records << codex_line(rng, ts(t), terms)
+        end
+        name = "rollout-#{start.utc.strftime('%Y-%m-%dT%H-%M-%S')}-#{id}.jsonl"
+        write(File.join(root, "sessions", start.utc.strftime("%Y/%m/%d"), name), records, t)
+        above = id
+      end
+    end
   end
 
   def codex_records(rng, id, cwd, start, terms)
