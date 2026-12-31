@@ -39,8 +39,9 @@ module SessionGrep
   ].freeze
 
   # uuid: the line's uuid (a fork copies lines with the same uuid). also_in: the other sessions that
-  # hold the same line, shown with it
-  Hit = Struct.new(:kind, :ts, :text, :agent_id, :uuid, :also_in, keyword_init: true)
+  # hold the same line, shown with it. terms: the words in the message, used to choose which hits
+  # text output shows (not printed)
+  Hit = Struct.new(:kind, :ts, :text, :agent_id, :uuid, :also_in, :terms, keyword_init: true)
 
   # Search words (ANDed when several). Tests lines and reports which words they contain
   class Matcher
@@ -62,10 +63,18 @@ module SessionGrep
       @terms.select.with_index { |_, i| s.include?(@needles[i]) }
     end
 
-    # Position of the first match (center of the snippet)
-    def index(str)
+    # [position, length] in str of the first match of each word found, in position order
+    def spans(str)
       s = norm(str)
-      @needles.filter_map { |n| s.index(n) }.min
+      found = @needles.filter_map { |n| (i = s.index(n)) && [i, n.length] }
+      return found.sort if s.length == str.length
+
+      # Some characters get longer when downcased (İ), so map positions back to str
+      at = []
+      str.each_char.with_index { |c, i| norm(c).length.times { at << i } }
+      return [] unless at.size == s.length
+
+      found.map { |i, len| [at[i], at[i + len - 1] + 1 - at[i]] }.sort
     end
 
     private
@@ -107,7 +116,7 @@ module SessionGrep
         branch: branch, started_at: started_at, last_message_at: last_message_at,
         updated_at: updated_at&.utc&.iso8601, title: title, first_prompt: first_prompt,
         forked_from: forked_from,
-        hits: hits.select { |h| kinds.include?(h.kind) }.map { |h| h.to_h.except(:uuid).compact },
+        hits: hits.select { |h| kinds.include?(h.kind) }.map { |h| h.to_h.except(:uuid, :terms).compact },
         hit_counts: counts, subagents: subagents.uniq,
         resume: resume_command, path: path
       }
@@ -139,15 +148,58 @@ module SessionGrep
     s.length > width ? "#{s[0, width - 1]}…" : s
   end
 
-  # Cut out the text around the matched word
+  # Cut out the text around the matched word. When the words found are too far apart to fit, cut a
+  # piece around each of them instead, so the snippet shows every word in the line: each word is kept
+  # whole, and the context around them shares what is left of the width
   def snippet(text, matcher, width = SNIPPET_WIDTH)
     s = one_line(text)
-    idx = matcher.index(s)
-    return truncate(s, width) if idx.nil? || s.length <= width
+    spans = matcher.spans(s)
+    return truncate(s, width) if spans.empty? || s.length <= width
 
-    start = [idx - (width / 3), 0].max
-    piece = s[start, width]
-    "#{start.positive? ? '…' : ''}#{piece}#{start + width < s.length ? '…' : ''}"
+    first = spans.first[0]
+    last_end = spans.map { |pos, len| pos + len }.max # a word inside a longer word can end earlier
+    if last_end - first <= width - (width / 3)
+      start = [first - (width / 3), 0].max
+      return "#{start.positive? ? '…' : ''}#{s[start, width]}#{start + width < s.length ? '…' : ''}"
+    end
+
+    groups = spans.map { |pos, len| [pos, pos + len] }
+    loop do
+      context = piece_context(groups, width)
+      merged = []
+      groups.each do |g|
+        if !merged.empty? && g[0] - merged.last[1] <= context
+          merged.last[1] = [merged.last[1], g[1]].max
+        else
+          merged << [g[0], g[1]]
+        end
+      end
+      break if merged.size == groups.size
+
+      groups = merged
+    end
+    pieces(s, groups, piece_context(groups, width))
+  end
+
+  # The context each piece gets: the width left after the words, shared equally
+  def piece_context(groups, width)
+    [(width - groups.sum { |g| g[1] - g[0] }) / groups.size, 0].max
+  end
+
+  # One piece per [from, to) group, with a third of the context before it and the rest after,
+  # joined with "…" where text is left out
+  def pieces(s, groups, context)
+    out = +""
+    prev_end = 0
+    groups.each do |from, to|
+      start = [from - (context / 3), prev_end].max
+      finish = [to + context - (context / 3), s.length].min
+      out << "…" if start > prev_end
+      out << s[start, finish - start]
+      prev_end = finish
+    end
+    out << "…" if prev_end < s.length
+    out
   end
 
   def starts_with_any?(text, prefixes)
@@ -347,7 +399,8 @@ module SessionGrep
       next unless opts[:kinds].include?(e.kind)
 
       session.terms.merge(e.terms)
-      session.hits << Hit.new(kind: e.kind, ts: e.ts, agent_id: agent_id, text: e.text, uuid: e.uuid)
+      session.hits << Hit.new(kind: e.kind, ts: e.ts, agent_id: agent_id, text: e.text, uuid: e.uuid,
+                              terms: e.terms)
     end
   end
 
@@ -1032,6 +1085,15 @@ module SessionGrep
 
   def print_text(list, opts, io = $stdout)
     home = Dir.home
+    terms = opts[:terms].uniq
+    # The words each session doesn't show in its own lines: a fork's copies are shown in the original
+    # session only (with "also in"), so the original's lines should show them
+    missing = {}
+    list.each do |s|
+      own = s.hits.flat_map { |h| h.terms || [] }
+      left = terms.reject { |t| own.include?(t) }
+      missing[s.id] = left unless left.empty?
+    end
     list.each do |s|
       cwd = s.cwd ? s.cwd.sub(home, "~") : "?"
       head = s.sort_time.localtime
@@ -1045,7 +1107,7 @@ module SessionGrep
       io.puts "  title: #{s.title}" if s.title
       io.puts "  fork of: #{s.forked_from}" if s.forked_from
       io.puts "  first: #{s.first_prompt}" if s.first_prompt
-      shown = s.hits.first(opts[:max_hits])
+      shown = shown_hits(s.hits, terms, opts[:max_hits], missing)
       prev = date
       shown.each do |h|
         who = h.agent_id ? "#{h.kind}@#{h.agent_id[0, 20]}" : h.kind
@@ -1061,6 +1123,54 @@ module SessionGrep
       io.puts "  (#{extra.join('; ')})" unless extra.empty?
       io.puts "  resume: #{s.resume_command}"
       io.puts
+    end
+  end
+
+  # The hits text output shows: with several words, first the hits that show words not yet shown
+  # (most new words first, then earliest), then the earliest of the rest; printed in time order.
+  # Each pick shows at least one new word, so every word is shown when max >= the number of words.
+  # With fewer slots this greedy choice can miss a combination that shows more words.
+  # missing: { session id => words it doesn't show itself }. After the words of this session, the
+  # slots left go to hits also in such a session (also_in) that show those words for it. That second
+  # step is greedy too, so with few slots it can miss some of those words
+  def shown_hits(hits, terms, max, missing = {})
+    return hits.first(max) if terms.size < 2
+
+    others = hits.map do |h|
+      own = h.terms || []
+      (h.also_in || []).flat_map { |id| (missing[id] || []).select { |t| own.include?(t) }.map { |t| "#{id}\n#{t}" } }
+    end
+    picked = []
+    pick_covering(hits.map { |h| h.terms || [] }, terms, picked, max)
+    pick_covering(others, others.flatten.uniq, picked, max)
+    hits.each_index do |i|
+      break if picked.size >= max
+
+      picked << i unless picked.include?(i)
+    end
+    picked.sort.map { |i| hits[i] }
+  end
+
+  # Adds to picked (indexes) the items that cover the most of wanted not yet covered, earliest first,
+  # until wanted is covered or picked has max items. covers[i] is what item i covers
+  def pick_covering(covers, wanted, picked, max)
+    left = wanted.reject { |w| picked.any? { |i| covers[i].include?(w) } }
+    while picked.size < max && !left.empty?
+      best = nil
+      best_count = 0
+      covers.each_with_index do |c, i|
+        next if picked.include?(i)
+
+        count = left.count { |w| c.include?(w) }
+        if count > best_count
+          best = i
+          best_count = count
+        end
+      end
+      break if best.nil?
+
+      picked << best
+      left = left.reject { |w| covers[best].include?(w) }
     end
   end
 
@@ -1211,7 +1321,10 @@ module SessionGrep
       end
       o.on("--include-self", "Include the $CLAUDE_CODE_SESSION_ID session") { opts[:include_self] = true }
       o.on("--limit N", Integer, "Only the newest N sessions") { |v| opts[:limit] = v }
-      o.on("--hits N", Integer, "Matching lines shown per session (default 3; --json prints all)") { |v| opts[:max_hits] = v }
+      o.on("--hits N", Integer, "Matching lines shown per session (default 3; --json prints all).",
+           "With several WORDs, lines that show each word are chosen first",
+           "(every word is shown when N is at least the number of WORDs,",
+           "except words a fork has only in lines copied from the original)") { |v| opts[:max_hits] = v }
       o.on("--json", "Print JSON Lines (one session per line)") { opts[:json] = true }
       o.on("--list", "List sessions (no WORD) in the --cwd / --since / --until range") { opts[:list] = true }
       o.on("--show ID", "Print one session's messages in time order (session or agent ID prefix)") { |v| opts[:show] = v }

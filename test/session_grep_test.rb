@@ -734,6 +734,28 @@ class SessionGrepTest < Minitest::Test
     assert_equal ["banana は fork 側でも"], list.last["hits"].map { |h| h["text"] }
   end
 
+  # A word that a fork matched only in copied lines is shown in the original session's lines (with
+  # "also in"), since the fork itself no longer shows those lines
+  def test_text_output_shows_words_a_fork_matched_in_copies
+    orig = "aaaaaaaa-1111-4111-8111-111111111111"
+    fork = "bbbbbbbb-2222-4222-8222-222222222222"
+    proj = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"))
+    shared = [["cccccccc-0000-4000-8000-000000000001", "example-app の end", "2026-10-11T00:00:01Z"],
+              ["cccccccc-0000-4000-8000-000000000002", "example-app の retry", "2026-10-11T00:00:02Z"]]
+    copied = { forkedFrom: { sessionId: orig, messageUuid: "cccccccc-0000-4000-8000-000000000002" } }
+    write_jsonl(File.join(proj, "#{orig}.jsonl"),
+                shared.map { |u, t, ts| user(CWD_B, orig, t, ts, uuid: u) } +
+                [user(CWD_B, orig, "retry end どちらも", "2026-10-11T00:00:03Z", uuid: "cccccccc-0000-4000-8000-000000000003")])
+    write_jsonl(File.join(proj, "#{fork}.jsonl"),
+                shared.map { |u, t, ts| user(CWD_B, fork, t, ts, copied.merge(uuid: u)) } +
+                [user(CWD_B, fork, "fork で end", "2026-10-12T00:00:00Z", uuid: "cccccccc-0000-4000-8000-000000000004")])
+    out, _, status = run_cli("retry", "end", "--tool", "claude", "--hits", "2")
+    assert_equal 0, status.exitstatus
+    orig_part = out.split("\n\n").find { |b| b.include?("claude --resume #{orig}") }
+    assert_includes orig_part, "example-app の retry  (also in #{fork})"
+    assert_includes orig_part, "retry end どちらも"
+  end
+
   # /fork copies lines without forkedFrom, but with the same uuid: a message is shown once, with a note
   # naming the other session, and counted once
   def test_fork_copy_without_forked_from_is_shown_once
@@ -829,6 +851,65 @@ class SessionGrepTest < Minitest::Test
         assert_equal size, out.lines.size, "SPINEL_GC_STRESS=#{stress} #{args.join(' ')}"
       end
     end
+  end
+
+  # With several words, the lines shown in text output cover every word before filling up with the
+  # earliest lines, so a word that appears only after --hits lines of another word is still seen
+  def test_text_output_shows_every_and_word
+    sid = "88888888-8888-8888-8888-888888888888"
+    write_jsonl(File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"), "#{sid}.jsonl"), [
+      user(CWD_B, sid, "example-app の retry 1", "2026-10-07T00:00:01Z"),
+      user(CWD_B, sid, "example-app の retry 2", "2026-10-07T00:00:02Z"),
+      user(CWD_B, sid, "example-app の retry 3", "2026-10-07T00:00:03Z"),
+      assistant(CWD_B, sid, [{ type: "text", text: "retry には idemkey を使うと決めました" }], "2026-10-07T00:00:04Z")
+    ])
+    out, _, status = run_cli("retry", "idemkey", "--tool", "claude")
+    assert_equal 0, status.exitstatus
+    shown = out.lines.grep(/^  \[/)
+    assert_equal 3, shown.size
+    assert_match(/retry 1/, shown[0])
+    assert_match(/retry 2/, shown[1])
+    assert_match(/\[agent \d\d:\d\d\] retry には idemkey を使うと決めました/, shown[2])
+    assert_match(/\+1 more/, out)
+    # --json is unchanged: every hit, in time order, without the fields used for choosing
+    list, = json_cli("retry", "idemkey", "--tool", "claude")
+    assert_equal 4, list.first["hits"].size
+    assert_equal %w[kind text ts], list.first["hits"].last.keys.sort
+  end
+
+  # When the words of a long line are too far apart for one snippet, the snippet is made of a piece
+  # around each word, so every word in the line is seen
+  def test_snippet_shows_far_apart_words
+    sid = "99999999-9999-9999-9999-999999999999"
+    write_jsonl(File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"), "#{sid}.jsonl"), [
+      user(CWD_B, sid, "#{'w' * 100} retry #{'x' * 300} idemkey #{'y' * 100}", "2026-10-07T00:00:01Z")
+    ])
+    out, _, status = run_cli("retry", "idemkey", "--tool", "claude", "--hits", "1")
+    assert_equal 0, status.exitstatus
+    shown = out.lines.grep(/^  \[/)
+    assert_equal 1, shown.size
+    text = shown[0][/\] (.*)$/, 1]
+    assert_match(/\A…w+ retry x+…x+ idemkey y+…\z/, text)
+    assert_operator text.length, :<=, SessionGrep::SNIPPET_WIDTH + 3
+    # Words close together keep the single snippet around the first match
+    m = SessionGrep::Matcher.new(%w[retry idemkey], false)
+    long = "#{'w' * 100} retry then idemkey #{'y' * 300}"
+    assert_equal "…#{'w' * 52} retry then idemkey #{'y' * 88}…", SessionGrep.snippet(long, m)
+    # A long word is kept whole in its piece; the context gets what is left of the width
+    ident = "example_app_#{'z' * 52}"
+    m = SessionGrep::Matcher.new([ident, "end"], false)
+    text = SessionGrep.snippet("#{'w' * 100} #{ident} #{'x' * 300} end #{'y' * 100}", m)
+    assert_includes text, ident
+    assert_includes text, " end "
+    assert_operator text.length, :<=, SessionGrep::SNIPPET_WIDTH + 3
+    # A word inside a longer word starts later but ends earlier; the longer word is still kept whole
+    long_word = "abc#{'z' * 117}"
+    m = SessionGrep::Matcher.new([long_word, "bc"], false)
+    assert_includes SessionGrep.snippet("#{'x' * 100}#{long_word}end", m), long_word
+    # With -i, a character whose lowercase is longer (İ) doesn't shift the pieces
+    m = SessionGrep::Matcher.new(%w[retry end], true)
+    text = SessionGrep.snippet("RETRY#{'İ' * 40}#{'x' * 300}END", m)
+    assert_match(/\ARETRYİ{40}x*…x+END\z/, text)
   end
 
   # The help says that --repo matches the cwd the session started in

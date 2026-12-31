@@ -6,7 +6,7 @@ It answers "which session was that conversation in?". It also works as a Claude 
 
 ## Features
 
-- Multiple words are ANDed (all of them must appear somewhere in the same session, not necessarily on the same line)
+- Multiple words are ANDed (all of them must appear somewhere in the same session, not necessarily on the same line). The few matching lines shown per session include every word, as long as `--hits` is at least the number of words. Words that a fork matched only in lines copied from the original are shown in the original's lines when slots are left over, without that guarantee
 - By default it looks only at human input, agent replies, and messages between agents. Tool input/output and thinking are only counted (`--all` shows them too)
 - Narrow with `--repo` (substring of the cwd), `--since` / `--until`, and `--tool claude|codex`
 - `--json` prints JSON Lines, one session per line (for agents)
