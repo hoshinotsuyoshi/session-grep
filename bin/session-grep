@@ -822,7 +822,10 @@ module SessionGrep
   # ---- Search -------------------------------------------------------------
 
   def in_range?(path, opts)
-    m = File.mtime(path)
+    time_in_range?(File.mtime(path), opts)
+  end
+
+  def time_in_range?(m, opts)
     return false if opts[:since] && m < opts[:since]
     return true unless opts[:until]
 
@@ -833,7 +836,8 @@ module SessionGrep
     opts[:exclude].any? { |x| id.start_with?(x) }
   end
 
-  def search(terms, opts)
+  # notes collects lines that explain why nothing was found (see cwd_only_notes)
+  def search(terms, opts, notes = [])
     sessions = {}
     ic = opts[:ignore_case]
     matcher = Matcher.new(terms, ic)
@@ -889,7 +893,11 @@ module SessionGrep
     list.reject! { |s| s.subagents.any? { |a| a.start_with?("codex:") } } unless opts[:subagents]
     # Drop sessions where the shown kinds of messages don't contain every word (--all checks all kinds).
     # --list has no words and keeps every session in range
-    list.select! { |s| s.hits.any? && terms.all? { |t| s.terms.include?(t) } } unless opts[:list]
+    unless opts[:list]
+      before = list.dup
+      list.select! { |s| s.hits.any? && terms.all? { |t| s.terms.include?(t) } }
+      notes.concat(cwd_only_notes(before, terms, opts)) if list.empty?
+    end
     list.each do |s|
       s.hits = s.hits.each_with_index.sort_by { |h, i| [h.ts.to_s, i] }.map(&:first)
       s.last_message_at = last_message_at(s.path, s.tool == "claude" ? Claude : Codex)
@@ -898,6 +906,116 @@ module SessionGrep
     list = merge_fork_copies(list, opts[:limit]) unless opts[:list]
     list = list.last(opts[:limit]) if opts[:limit]
     list
+  end
+
+  # ---- Saying why nothing was found ---------------------------------------
+
+  # A word found only in a session's cwd (the repo name in "482 example-app") is metadata, so the
+  # session is dropped. Say so and say which --repo to put in its place. Only the replacement is
+  # given, not a whole command, so the other options (--since, --include-self, ...) stay as typed
+  def cwd_only_notes(sessions, terms, opts)
+    notes = []
+    terms.each do |t|
+      in_cwd = Matcher.new([t], opts[:ignore_case])
+      others = terms.reject { |o| o == t }
+      matched = sessions.select do |s|
+        s.cwd && in_cwd.any?(s.cwd) && !s.terms.include?(t) && others.all? { |o| s.terms.include?(o) }
+      end
+      next if matched.empty?
+
+      n = matched.size
+      repo = cwd_spelling(matched.first.cwd, t, opts[:ignore_case])
+      # --repo=VALUE, so a value starting with "-" is not read as an option
+      arg = repo.start_with?("-") ? "--repo=#{Shellwords.escape(repo)}" : "--repo #{Shellwords.escape(repo)}"
+      what = others.empty? ? "to list the sessions there, replace the word (and its -e, if any) with --list #{arg}" : "to narrow by directory, replace the word (and its -e, if any) with #{arg}"
+      notes << "session-grep: \"#{t}\" appears only in the cwd of #{n} session#{n == 1 ? '' : 's'}; #{what}"
+    end
+    notes
+  end
+
+  # --repo is case-sensitive even with -i, so suggest the word as the cwd spells it. The cwd is compared
+  # piece by piece rather than by position in cwd.downcase, which can be longer than cwd (e.g. "İ")
+  def cwd_spelling(cwd, word, ignore_case)
+    return word unless ignore_case
+
+    target = word.downcase
+    n = word.length
+    i = 0
+    while i + n <= cwd.length
+      piece = cwd[i, n]
+      return piece if piece.downcase == target
+
+      i += 1
+    end
+    word
+  end
+
+  HISTORY_SHOWN = 5
+
+  # One session's prompts in history.jsonl (or one prompt, for old entries without sessionId)
+  class HistoryPrompts
+    attr_accessor :sid, :project, :time, :text, :terms
+
+    def initialize(sid, project)
+      @sid = sid
+      @project = project
+      @time = nil
+      @text = nil
+      @terms = []
+    end
+  end
+
+  # Claude Code deletes session logs after cleanupPeriodDays (30 by default), but the prompts typed in
+  # them stay in ~/.claude/history.jsonl. When the logs match nothing, point at the prompts of sessions
+  # whose log is gone and that have every word, so the time and directory can still be traced
+  def history_notes(terms, opts)
+    return [] unless opts[:tools].include?("claude")
+
+    path = File.join(File.dirname(opts[:claude_dir]), "history.jsonl")
+    return [] unless File.file?(path)
+
+    matcher = Matcher.new(terms, opts[:ignore_case])
+    live = Claude.files(opts[:claude_dir], nil).to_set { |f| Claude.session_id(f) }
+    groups = {}
+    n = 0
+    rg_lines([path], terms, opts[:ignore_case]) do |_, line|
+      n += 1
+      rec = parse_json(line)
+      next unless rec.is_a?(Hash) && rec["display"].is_a?(String) && rec["timestamp"].is_a?(Integer)
+
+      found = matcher.found(rec["display"])
+      next if found.empty?
+
+      time = Time.at(rec["timestamp"] / 1000)
+      next unless time_in_range?(time, opts)
+
+      project = rec["project"].to_s
+      next if opts[:cwd] && !project.include?(opts[:cwd])
+
+      sid = rec["sessionId"].is_a?(String) && !rec["sessionId"].empty? ? rec["sessionId"] : nil
+      next if sid && (live.include?(sid) || excluded?(sid, opts))
+
+      g = (groups[sid || "line #{n}"] ||= HistoryPrompts.new(sid, project))
+      g.terms = (g.terms + found).uniq
+      if g.time.nil? || time >= g.time
+        g.time = time
+        g.text = rec["display"]
+      end
+    end
+    gone = groups.values.select { |g| terms.all? { |t| g.terms.include?(t) } }
+    return [] if gone.empty?
+
+    gone = gone.each_with_index.sort_by { |g, i| [g.time, i] }.map(&:first)
+    home = Dir.home
+    notes = ["session-grep: no session logs match, but #{path.sub(home, '~')} has prompts with every word " \
+             "from sessions whose logs are gone (Claude Code deletes logs older than cleanupPeriodDays, " \
+             "30 days by default). They can't be resumed; the time and directory may lead to the work:"]
+    notes << "  (+#{gone.size - HISTORY_SHOWN} older)" if gone.size > HISTORY_SHOWN
+    gone.last(HISTORY_SHOWN).each do |g|
+      notes << "  #{g.time.localtime.strftime('%Y-%m-%d %H:%M')}  #{g.project.sub(home, '~')}  " \
+               "#{g.sid ? g.sid[0, 8] : '?'}  #{snippet(g.text, matcher, 100)}"
+    end
+    notes
   end
 
   # ---- Output -------------------------------------------------------------
@@ -1066,6 +1184,8 @@ module SessionGrep
         - The session running the search ($CLAUDE_CODE_SESSION_ID) is excluded by default
         - --list lists the sessions in a --cwd / --since range without a WORD (hits are empty)
         - Exit status: 0 = found, 1 = nothing found, 2 = usage error (one line on stderr)
+        - When nothing is found, stderr may say why (not with --json): a word found only in the cwd,
+          or prompts in ~/.claude/history.jsonl from sessions whose logs were deleted
 
       USAGE
       o.on("-e WORD", "Search word. Repeat for AND") { |v| opts[:terms] << v }
@@ -1119,8 +1239,14 @@ module SessionGrep
     elsif opts[:terms].empty? || opts[:terms].any?(&:empty?)
       raise "give a WORD to search, or --list to list sessions by --cwd / --since (see --help)"
     end
-    list = search(opts[:terms].uniq, opts)
+    notes = []
+    list = search(opts[:terms].uniq, opts, notes)
     opts[:json] ? print_json(list, opts) : print_text(list, opts)
+    # Explanations go to stderr and never with --json: agents often run it with 2>&1 piped into jq
+    if list.empty? && !opts[:json] && !opts[:list]
+      notes.concat(history_notes(opts[:terms].uniq, opts))
+      notes.each { |l| warn l }
+    end
     list.empty? ? 1 : 0
   rescue OptionParser::ParseError, RuntimeError => e
     warn "session-grep: #{e.message}"

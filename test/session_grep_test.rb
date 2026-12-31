@@ -442,6 +442,136 @@ class SessionGrepTest < Minitest::Test
     assert_empty out
   end
 
+  # ---- Saying why nothing was found ----
+
+  APP_CWD = "/Users/x/src/example-app-01"
+  GONE_SID = "66666666-6666-6666-6666-666666666666"
+
+  def build_app_session
+    sid = "88888888-8888-8888-8888-888888888888"
+    write_jsonl(File.join(@claude, APP_CWD.gsub(/[^A-Za-z0-9]/, "-"), "#{sid}.jsonl"), [
+      user(APP_CWD, sid, "PR 482 を見て", "2026-10-08T00:00:01Z"),
+      assistant(APP_CWD, sid, [{ type: "text", text: "482 はマージ済みです" }], "2026-10-08T00:00:02Z")
+    ])
+    sid
+  end
+
+  def test_word_only_in_cwd_suggests_repo
+    sid = build_app_session
+    out, err, status = run_cli("482", "example-app")
+    assert_equal 1, status.exitstatus
+    assert_empty out
+    assert_includes err, "\"example-app\" appears only in the cwd of 1 session"
+    assert_includes err, "to narrow by directory, replace the word (and its -e, if any) with --repo example-app"
+    list, = json_cli("482", "--repo", "example-app")
+    assert_equal [sid], list.map { |s| s["session_id"] }
+    # One word that is only in the cwd: listing by directory is the way
+    _, err, status = run_cli("example-app", "--tool", "claude")
+    assert_equal 1, status.exitstatus
+    assert_includes err, "to list the sessions there, replace the word (and its -e, if any) with --list --repo example-app"
+    # -i matches the cwd ignoring case too. --repo is case-sensitive, so the command uses the cwd's spelling
+    _, err, = run_cli("-i", "482", "EXAMPLE-APP")
+    assert_includes err, "replace the word (and its -e, if any) with --repo example-app"
+    list, = json_cli("-i", "482", "--repo", "example-app")
+    assert_equal [sid], list.map { |s| s["session_id"] }
+  end
+
+  # The note says only what replaces the word, so the options typed (here --include-self) are kept.
+  # A cwd whose downcase is longer than itself still gives the cwd's spelling
+  def test_cwd_note_keeps_other_options_and_unicode_spelling
+    sid = "13131313-1313-1313-1313-131313131313"
+    cwd = "/Users/x/İ/example-app"
+    write_jsonl(File.join(@claude, cwd.gsub(/[^A-Za-z0-9]/, "-"), "#{sid}.jsonl"), [
+      user(cwd, sid, "lychee の件", "2026-10-09T00:00:01Z")
+    ])
+    _, err, status = run_cli("-i", "lychee", "EXAMPLE-APP", "--include-self", env: { "CLAUDE_CODE_SESSION_ID" => sid })
+    assert_equal 1, status.exitstatus
+    assert_includes err, "replace the word (and its -e, if any) with --repo example-app"
+    refute_includes err, "session-grep lychee"
+    list, err, status = json_cli("-i", "lychee", "--repo", "example-app", "--include-self",
+                                 env: { "CLAUDE_CODE_SESSION_ID" => sid })
+    assert status.success?, err
+    assert_equal [sid], list.map { |s| s["session_id"] }
+  end
+
+  # The suggested --repo must still be read as a value when it starts with "-"
+  def test_suggested_command_keeps_words_starting_with_dash
+    sid = "12121212-1212-1212-1212-121212121212"
+    cwd = "/Users/x/src/-dash-app"
+    write_jsonl(File.join(@claude, cwd.gsub(/[^A-Za-z0-9]/, "-"), "#{sid}.jsonl"), [
+      user(cwd, sid, "--verbose の意味は?", "2026-10-09T00:00:01Z")
+    ])
+    _, err, status = run_cli("-e", "--verbose", "-e", "-dash-app")
+    assert_equal 1, status.exitstatus
+    assert_includes err, "replace the word (and its -e, if any) with --repo=-dash-app"
+    list, err, status = json_cli("-e", "--verbose", "--repo=-dash-app")
+    assert status.success?, err
+    assert_equal [sid], list.map { |s| s["session_id"] }
+  end
+
+  def test_no_explanation_with_json_or_when_nothing_is_anywhere
+    build_app_session
+    out, err, status = run_cli("482", "example-app", "--json")
+    assert_equal 1, status.exitstatus
+    assert_empty out
+    assert_empty err
+    out, err, status = run_cli("absentterm")
+    assert_equal 1, status.exitstatus
+    assert_empty out
+    assert_empty err
+  end
+
+  def write_history(entries)
+    File.write(File.join(@dir, "history.jsonl"), entries.map { |e| JSON.generate(e) + "\n" }.join)
+  end
+
+  def history(display, time, project, sid = nil)
+    rec = { display: display, pastedContents: {}, timestamp: (time.to_i * 1000) + 123, project: project }
+    rec[:sessionId] = sid if sid
+    rec
+  end
+
+  def test_prompts_of_deleted_sessions_are_pointed_out_from_history
+    write_history([
+      history("mango の移行を始めて", Time.utc(2026, 9, 1, 1, 0), APP_CWD, GONE_SID),
+      history("続き: mango を pear に", Time.utc(2026, 9, 1, 2, 0), APP_CWD, GONE_SID),
+      # SID's log still exists, so it is not a deleted session
+      history("mango pear", Time.utc(2026, 10, 1, 0, 0), CWD_A, SID),
+      # An old entry without sessionId
+      history("mango と pear の比較", Time.utc(2026, 8, 1, 0, 0), CWD_B),
+      history("pear だけ", Time.utc(2026, 9, 2, 0, 0), CWD_B, "99999999-9999-9999-9999-999999999999"),
+      { not_a_prompt: true }
+    ])
+    out, err, status = run_cli("mango", "pear")
+    assert_equal 1, status.exitstatus
+    assert_empty out
+    assert_includes err, "history.jsonl has prompts with every word"
+    lines = err.lines.grep(/\A  /)
+    assert_equal 2, lines.size, err
+    assert_includes lines[0], "/Users/x/src/github.com/other/repo"
+    assert_includes lines[0], "mango と pear の比較"
+    assert_includes lines[1], "/Users/x/src/example-app-01"
+    assert_includes lines[1], GONE_SID[0, 8]
+    assert_includes lines[1], "mango を pear に"
+    refute_includes err, SID[0, 8]
+    refute_includes err, "99999999"
+
+    # The same filters as the search apply
+    _, err, = run_cli("mango", "pear", "--cwd", "example-app")
+    assert_equal 1, err.lines.grep(/\A  /).size, err
+    _, err, = run_cli("mango", "pear", "--since", "2026-08-15", "--until", "2026-08-31")
+    assert_empty err
+    _, err, = run_cli("mango", "pear", "--tool", "codex")
+    assert_empty err
+    _, err, = run_cli("mango", "pear", "--exclude-session", GONE_SID[0, 8], "--cwd", "example-app")
+    assert_empty err
+    _, err, = run_cli("-i", "MANGO", "--cwd", "example-app")
+    assert_includes err, GONE_SID[0, 8]
+    out, err, = run_cli("mango", "pear", "--json")
+    assert_empty out
+    assert_empty err
+  end
+
   # The first line of --show --json has the session's times, like a search result
   def test_show_json_has_times
     out, _, status = run_cli("--show", SID[0, 8], "--json")

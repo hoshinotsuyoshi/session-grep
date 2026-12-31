@@ -5,6 +5,7 @@
 #
 #   ruby test/compare_binary.rb /path/to/session-grep [SCALE]
 
+require "json"
 require "open3"
 require "tmpdir"
 require_relative "synthetic_logs"
@@ -15,6 +16,13 @@ script = File.expand_path("../bin/session-grep", __dir__)
 
 Dir.mktmpdir do |dir|
   logs = SyntheticLogs.generate(dir, scale: scale)
+  # Prompts whose session logs are gone, next to the Claude projects dir like ~/.claude/history.jsonl
+  history = [
+    { display: "quince の移行", timestamp: 1_767_000_000_123, project: "/home/u/src/github.com/org-1/proj-01",
+      sessionId: "aaaaaaaa-0000-4000-8000-000000000001" },
+    { display: "quince と zephyr", timestamp: 1_767_100_000_456, project: "/home/u/src/github.com/org-0/proj-00" }
+  ]
+  File.write(File.join(File.dirname(logs[:claude_dir]), "history.jsonl"), history.map { |h| "#{JSON.generate(h)}\n" }.join)
   env = { "SESSION_GREP_CLAUDE_DIR" => logs[:claude_dir], "SESSION_GREP_CODEX_DIR" => logs[:codex_dir],
           "TZ" => "Asia/Tokyo", "CLAUDE_CODE_SESSION_ID" => "" }
   claude_id = File.basename(Dir.glob(File.join(logs[:claude_dir], "*", "*.jsonl")).min, ".jsonl")
@@ -38,6 +46,13 @@ Dir.mktmpdir do |dir|
     ["--show", claude_id, "--json", "--full"],
     ["--show", codex_id[0, 13], "--all"],
     %w[absentterm],
+    %w[zephyr proj-03],
+    %w[-i zephyr PROJ-03],
+    %w[-e -x -e zephyr],
+    %w[--tool claude proj-03],
+    %w[quince],
+    %w[-i QUINCE --cwd proj-01],
+    %w[--json quince zephyr],
     %w[--since bogus zephyr],
     %w[--hits x zephyr],
     %w[--help],

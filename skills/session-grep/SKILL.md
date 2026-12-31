@@ -52,7 +52,9 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
 - For an issue or PR, search the number and the repo name as two words (`4821 example-app`), not the URL or `repo#4821`. Logs write the same issue in several forms (URL, `owner/repo#N`, `#N`), and a single form misses the others.
 - Ids and names work well: Artifact ids, hc terminal names (`review-42`), branch names, rare product or tool names.
 - Use the word you already have (an issue number, a PR number) even when you also know the directory; `--cwd` alone lists, it doesn't answer "who did X".
-- When nothing matches: drop a word, add `--all` (to also search tool input and output), or widen `--since`.
+- When nothing matches: drop a word, add `--all` (to also search tool input and output), or widen `--since`. Read stderr first (not printed with `--json`):
+  - `"example-app" appears only in the cwd of N sessions`: the repo name is only in the cwd, which is metadata. Replace that word with the suggested `--repo example-app` (`session-grep 482 --repo example-app`).
+  - `history.jsonl has prompts with every word from sessions whose logs are gone`: Claude Code deleted those logs (after `cleanupPeriodDays`, 30 days by default). They can't be resumed, but the listed time, directory and session id prefix can lead to the branch or PR.
 
 ## Kinds of matching lines
 

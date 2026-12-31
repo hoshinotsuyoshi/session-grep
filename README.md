@@ -60,6 +60,8 @@ Words are fixed strings, not regular expressions. Common words can take a few se
 
 Exit status is 0 when something was found, 1 when nothing was, and 2 for a usage error (one line on stderr). `--json` is JSON Lines, one object per line; see `skills/session-grep/SKILL.md` for the keys and examples for agents.
 
+When nothing is found, stderr may say why (never with `--json`): a word that appears only in the sessions' cwd, with the `--repo` to put in its place, or prompts in `~/.claude/history.jsonl` from sessions whose logs Claude Code already deleted (it removes them after `cleanupPeriodDays`, 30 days by default).
+
 `--repo` matches the cwd the session was started in. A session started in another directory that touched this repo is not included; search without `--repo` if you don't want to miss it.
 
 ## Use as a Claude Code skill
