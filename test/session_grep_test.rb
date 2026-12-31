@@ -24,6 +24,9 @@ class SessionGrepTest < Minitest::Test
   SID3 = "33333333-3333-3333-3333-333333333333"
   SID4 = "44444444-4444-4444-4444-444444444444"
   CODEX_ID = "019a0000-aaaa-7bbb-8ccc-dddddddddddd"
+  # uuids of SID's lines that the fork SID4 copies
+  U1 = "aaaaaaaa-0000-4000-8000-000000000001"
+  U2 = "aaaaaaaa-0000-4000-8000-000000000002"
 
   def setup
     @dir = Dir.mktmpdir
@@ -58,8 +61,8 @@ class SessionGrepTest < Minitest::Test
       { type: "permission-mode", permissionMode: "auto", sessionId: SID },
       { type: "attachment", cwd: CWD_A, sessionId: SID, timestamp: "2026-10-01T00:00:00Z",
         attachment: { content: "skills: banana-skill" } },
-      user(CWD_A, SID, "最初の質問です", "2026-10-01T00:00:01Z"),
-      user(CWD_A, SID, "banana の件どうなった?", "2026-10-01T00:00:02Z"),
+      user(CWD_A, SID, "最初の質問です", "2026-10-01T00:00:01Z", uuid: U1),
+      user(CWD_A, SID, "banana の件どうなった?", "2026-10-01T00:00:02Z", uuid: U2),
       assistant(CWD_A, SID, [{ type: "text", text: "banana は対応済みです" }], "2026-10-01T00:00:03Z"),
       assistant(CWD_A, SID, [{ type: "tool_use", name: "Bash", input: { command: "rg banana" } }],
                 "2026-10-01T00:00:04Z"),
@@ -87,11 +90,11 @@ class SessionGrepTest < Minitest::Test
       user(CWD_A, SID3, "grape を調べて", "2026-10-01T14:00:00Z"),
       assistant(CWD_A, SID3, [{ type: "text", text: "grape は 2 件" }], "2026-10-01T16:00:00Z")
     ])
-    # A session forked from SID: the copied lines have forkedFrom
-    fork = { forkedFrom: { sessionId: SID, messageUuid: "u1" } }
+    # A session forked from SID with /branch: the copied lines keep their uuid and have forkedFrom
+    fork = { forkedFrom: { sessionId: SID, messageUuid: U2 } }
     write_jsonl(File.join(proj_a, "#{SID4}.jsonl"), [
-      user(CWD_A, SID4, "最初の質問です", "2026-10-01T00:00:01Z", fork),
-      user(CWD_A, SID4, "banana の件どうなった?", "2026-10-01T00:00:02Z", fork),
+      user(CWD_A, SID4, "最初の質問です", "2026-10-01T00:00:01Z", fork.merge(uuid: U1)),
+      user(CWD_A, SID4, "banana の件どうなった?", "2026-10-01T00:00:02Z", fork.merge(uuid: U2)),
       user(CWD_A, SID4, "fig を追加で", "2026-10-05T00:00:00Z")
     ])
   end
@@ -558,6 +561,10 @@ class SessionGrepTest < Minitest::Test
   def test_forked_session_does_not_duplicate_parent
     list, = json_cli("banana", "--tool", "claude")
     refute_includes list.map { |s| s["session_id"] }, SID4
+    hit = list.first["hits"].find { |h| h["text"].include?("banana の件") }
+    assert_equal [SID4], hit["also_in"]
+    out, = run_cli("banana", "--tool", "claude")
+    assert_includes out, "banana の件どうなった?  (also in #{SID4})"
     list, = json_cli("fig", "--tool", "claude")
     assert_equal [SID4], list.map { |s| s["session_id"] }
     assert_equal SID, list.first["forked_from"]
@@ -565,11 +572,89 @@ class SessionGrepTest < Minitest::Test
     assert_match(/fork of: #{SID}/, out)
   end
 
-  # The $CLAUDE_CODE_SESSION_ID session is excluded. --include-self / --exclude-session
+  # A word only in the lines a /branch fork copied, ANDed with a word said after the fork, finds the fork
+  def test_forked_copy_counts_toward_and
+    list, = json_cli("banana", "fig", "--tool", "claude")
+    assert_equal [SID4], list.map { |s| s["session_id"] }
+    texts = list.first["hits"].map { |h| h["text"] }
+    assert_includes texts, "banana の件どうなった?"
+    assert_includes texts, "fig を追加で"
+  end
+
+  # When the original has been deleted (e.g. by the 30-day cleanup), the copies in the fork are shown
+  def test_forked_copy_shown_when_original_is_gone
+    File.delete(File.join(@claude, CWD_A.gsub(/[^A-Za-z0-9]/, "-"), "#{SID}.jsonl"))
+    list, = json_cli("banana", "--tool", "claude")
+    assert_equal [SID4], list.map { |s| s["session_id"] }
+    assert_equal ["banana の件どうなった?"], list.first["hits"].map { |h| h["text"] }
+    assert_nil list.first["hits"].first["also_in"]
+  end
+
+  # --limit picks the sessions first and the session showing a copied line is chosen among them: when
+  # the original is cut by --limit, the fork shows the copy
+  def test_forked_copy_shown_when_original_is_cut_by_limit
+    path = File.join(@claude, CWD_A.gsub(/[^A-Za-z0-9]/, "-"), "#{SID4}.jsonl")
+    File.write(path, JSON.generate(user(CWD_A, SID4, "banana は fork 側でも", "2026-10-06T00:00:00Z")) + "\n", mode: "a")
+    list, = json_cli("banana", "--tool", "claude", "--limit", "1")
+    assert_equal [SID4], list.map { |s| s["session_id"] }
+    assert_equal ["banana の件どうなった?", "banana は fork 側でも"], list.first["hits"].map { |h| h["text"] }
+    assert(list.first["hits"].none? { |h| h["also_in"] })
+    list, = json_cli("banana", "--tool", "claude")
+    assert_equal [SID, SID4], list.map { |s| s["session_id"] }
+    assert_equal ["banana は fork 側でも"], list.last["hits"].map { |h| h["text"] }
+  end
+
+  # /fork copies lines without forkedFrom, but with the same uuid: a message is shown once, with a note
+  # naming the other session, and counted once
+  def test_fork_copy_without_forked_from_is_shown_once
+    orig = "55555555-5555-5555-5555-555555555555"
+    copy = "66666666-6666-6666-6666-666666666666"
+    proj = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"))
+    shared = [
+      ["bbbbbbbb-0000-4000-8000-000000000001", user(CWD_B, nil, "kiwi 方式で進めて", "2026-10-09T00:00:00Z")],
+      ["bbbbbbbb-0000-4000-8000-000000000002",
+       assistant(CWD_B, nil, [{ type: "tool_use", name: "Bash", input: { command: "rg kiwi" } }], "2026-10-09T00:00:01Z")]
+    ]
+    lines = ->(sid) { shared.map { |u, r| r.merge(sessionId: sid, uuid: u) } }
+    write_jsonl(File.join(proj, "#{orig}.jsonl"), lines.call(orig))
+    write_jsonl(File.join(proj, "#{copy}.jsonl"),
+                lines.call(copy) + [user(CWD_B, copy, "mango も足して", "2026-10-10T00:00:00Z", uuid: "bbbbbbbb-0000-4000-8000-000000000003")])
+    list, = json_cli("kiwi", "--tool", "claude")
+    assert_equal 1, list.size
+    s = list.first
+    other = ([orig, copy] - [s["session_id"]]).first
+    assert_equal ["kiwi 方式で進めて"], s["hits"].map { |h| h["text"] }
+    assert_equal [other], s["hits"].first["also_in"]
+    assert_equal({ "human" => 1, "tool" => 1 }, s["hit_counts"])
+    list, = json_cli("kiwi", "mango", "--tool", "claude")
+    assert_equal [copy], list.map { |x| x["session_id"] }
+  end
+
+  # A copied meta line is counted once too, also when it is counted without parsing (a nested "uuid"
+  # key before the line's own uuid is not taken for it)
+  def test_fork_copy_of_meta_line_is_counted_once
+    orig = "55555555-5555-5555-5555-555555555555"
+    copy = "66666666-6666-6666-6666-666666666666"
+    proj = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"))
+    meta = { type: "attachment", attachment: { content: "plum skill", uuid: "cccccccc-0000-4000-8000-000000000009" },
+             uuid: "cccccccc-0000-4000-8000-000000000001" }
+    [[orig, "2026-10-11T00:00:00Z"], [copy, "2026-10-12T00:00:00Z"]].each do |sid, ts|
+      write_jsonl(File.join(proj, "#{sid}.jsonl"),
+                  [meta.merge(sessionId: sid), user(CWD_B, sid, "plum を #{sid[0]} で", ts, uuid: "#{sid[0, 8]}-0000-4000-8000-000000000002")])
+    end
+    [[], ["--all"]].each do |extra|
+      list, = json_cli("plum", "--tool", "claude", *extra)
+      assert_equal [orig, copy], list.map { |x| x["session_id"] }
+      assert_equal 1, list.sum { |x| x["hit_counts"].fetch("meta", 0) }, extra.inspect
+    end
+  end
+
+  # The $CLAUDE_CODE_SESSION_ID session is excluded. --include-self / --exclude-session.
+  # The fork SID4's copies of SID's lines are then shown in SID4, since SID is not listed
   def test_excludes_own_session
     env = { "CLAUDE_CODE_SESSION_ID" => SID }
     list, = json_cli("banana", env: env)
-    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+    assert_equal [CODEX_ID, SID4].sort, list.map { |s| s["session_id"] }.sort
     list, = json_cli("banana", "--include-self", env: env)
     assert_equal [SID, CODEX_ID].sort, list.map { |s| s["session_id"] }.sort
     list, = json_cli("banana", "--exclude-session", CODEX_ID[0, 8])
@@ -686,6 +771,16 @@ class SessionGrepTest < Minitest::Test
     assert_nil t.call("not json")
   end
 
+  # The line's own uuid comes after nested objects: the last one is taken, an escaped key is not
+  def test_claude_line_uuid
+    own = "cccccccc-0000-4000-8000-000000000001"
+    nested = "cccccccc-0000-4000-8000-000000000009"
+    line = JSON.generate({ type: "attachment", attachment: { uuid: nested, content: %("uuid":"#{nested}") }, uuid: own })
+    assert_equal own, SessionGrep::Claude.line_uuid(line)
+    assert_nil SessionGrep::Claude.line_uuid(JSON.generate({ type: "attachment", attachment: { content: %("uuid":"#{nested}") } }))
+    assert_nil SessionGrep::Claude.line_uuid(%({"type":"system","uuid":"short"}))
+  end
+
   def test_complete_json
     assert SessionGrep.complete_json?(%({"type":"attachment"}\n))
     refute SessionGrep.complete_json?(%({"type":"attachment","attachment":{"content":"banana))
@@ -693,8 +788,8 @@ class SessionGrepTest < Minitest::Test
   end
 
   # Lines that can't be a message are counted as meta without parsing, and the counts stay the same
-  # as when every line is parsed: a broken line is not counted, nor is a forked copy, and a line with
-  # a nested "type":"user" is parsed and still counted once
+  # as when every line is parsed: a broken line is not counted, a forked copy whose original isn't
+  # found is counted, and a line with a nested "type":"user" is parsed and still counted once
   def test_claude_meta_lines_counted_without_parsing
     sid = "88888888-8888-8888-8888-888888888888"
     path = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"), "#{sid}.jsonl")
@@ -710,10 +805,10 @@ class SessionGrepTest < Minitest::Test
     File.write(path, %({"type":"attachment","attachment":{"content":"quince), mode: "a") # being written
     list, = json_cli("quince", "--tool", "claude")
     s = list.first
-    assert_equal({ "human" => 2, "meta" => 2 }, s["hit_counts"])
+    assert_equal({ "human" => 2, "meta" => 3 }, s["hit_counts"])
     assert_equal SID, s["forked_from"]
     list, = json_cli("quince", "--tool", "claude", "--all")
-    assert_equal({ "human" => 2, "meta" => 2 }, list.first["hit_counts"])
+    assert_equal({ "human" => 2, "meta" => 3 }, list.first["hit_counts"])
   end
 
   # codex: event_msg is skipped and other non-message types are meta, judged from the top-level type

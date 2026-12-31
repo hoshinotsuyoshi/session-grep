@@ -67,13 +67,13 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
 
 Sessions with no match in `human` / `hc` / `agent` are not shown. Skill names and the like appear in every session as meta, so this drops them. To search inside tool output, use `--all`.
 
-A session forked in Claude holds copies of the original's lines with `forkedFrom`. Copied lines are not counted, and `fork of: <original id>` is shown (the same content doesn't appear twice).
+A session forked in Claude (`/branch`, `/fork`) holds copies of the original's lines with the same `uuid` (`/branch` also marks them with `forkedFrom` and `fork of: <original id>` is shown). A copied line counts toward the AND in the fork, so a word from before the fork and one from after it find the fork. Each line is shown once: in the original when both sessions are listed, followed by `(also in <other id>)` (`also_in` in JSON). `/fork` doesn't mark its copies, so there the line may be shown in the fork instead. If the original is not listed (deleted, filtered out, or excluded), the fork shows the copies.
 
 Matches in subagent logs (Claude's `<session>/subagents/`) are merged into the parent session with an `agent_id` (`--no-subagents` leaves them out). codex review subagent sessions are included by default.
 
 ## Main JSON keys
 
-`tool`, `session_id`, `cwd`, `cwd_exists`, `branch`, `started_at`, `last_message_at`, `updated_at`, `forked_from`, `title`, `first_prompt`, `hits[] {kind, ts, text, agent_id?}`, `hit_counts`, `subagents`, `resume`, `path`.
+`tool`, `session_id`, `cwd`, `cwd_exists`, `branch`, `started_at`, `last_message_at`, `updated_at`, `forked_from`, `title`, `first_prompt`, `hits[] {kind, ts, text, agent_id?, also_in?}`, `hit_counts`, `subagents`, `resume`, `path`.
 
 ## Resume
 
