@@ -127,7 +127,8 @@ module SyntheticLogs
     when 18...21
       user.call([{ type: "text", text: "<system-reminder>#{sentence(rng, terms)}</system-reminder>" },
                  { type: "text", text: sentence(rng, terms) }])
-    when 21...23 then user.call("<task-notification>#{sentence(rng, terms)}")
+    when 21...22 then user.call("<task-notification>#{sentence(rng, terms)}")
+    when 22...23 then queued_command(rng, terms)
     when 23...25 then user.call([{ type: "text", text: sentence(rng, terms) }], isMeta: true)
     when 25...45 then assistant.call([{ type: "text", text: sentence(rng, terms, 10, 60) }])
     when 45...65 then assistant.call([{ type: "tool_use", name: "Bash", input: { command: sentence(rng, terms, 3, 10) } }])
@@ -136,6 +137,17 @@ module SyntheticLogs
       user.call([{ type: "tool_result", content: big_text(rng, terms) }])
     else user.call([{ type: "tool_result", content: sentence(rng, terms, 5, 80) }])
     end
+  end
+
+  # A prompt typed while the agent was working (human or hc), or the same shape from a subagent (isMeta)
+  def queued_command(rng, terms)
+    text = sentence(rng, terms)
+    attachment = case rng.rand(3)
+                 when 0 then { prompt: text, origin: { kind: "human" } }
+                 when 1 then { prompt: "#{HC.first}#{text}", origin: { kind: "human" } }
+                 else { prompt: "<agent-message>#{text}</agent-message>", origin: { kind: "peer" }, isMeta: true }
+                 end
+    { type: "attachment", attachment: { type: "queued_command", commandMode: "prompt" }.merge(attachment) }
   end
 
   def codex_sessions(rng, root, count)

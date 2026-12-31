@@ -58,7 +58,7 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
 
 | kind | contents | default |
 |---|---|---|
-| `human` | human input (typed in Claude, role=user in codex) | shown |
+| `human` | human input (typed in Claude, including messages sent while the agent was working; role=user in codex) | shown |
 | `hc` | messages between agents (`<hc from=...>`, `<hc>` notifications, `<teammate-message>`, SendMessage) | shown |
 | `agent` | the agent's reply text | shown |
 | `tool` | tool input and output | count only |

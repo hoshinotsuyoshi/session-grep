@@ -502,9 +502,23 @@ module SessionGrep
         elsif types.include?("thinking") then ["thinking", text_of(content)]
         else ["meta", text_of(content)]
         end
+      when "attachment"
+        a = rec["attachment"]
+        return ["meta", nil] unless queued_prompt?(a)
+
+        text = text_of(a["prompt"])
+        kind, = classify_user_text(text)
+        [kind, text]
       else
         ["meta", nil]
       end
+    end
+
+    # A prompt typed while the agent was working, delivered between tool calls: logged as an
+    # attachment, not a user line. The same shape from a subagent carries isMeta and stays meta
+    def queued_prompt?(attachment)
+      attachment.is_a?(Hash) && attachment["type"] == "queued_command" &&
+        attachment["commandMode"] == "prompt" && !attachment["isMeta"]
     end
 
     def classify_user_text(text)
@@ -515,8 +529,13 @@ module SessionGrep
       ["human", text]
     end
 
+    # Only the key: its value may follow a space, and queued_prompt? judges it after parsing
+    QUEUED_PROMPT_MARK = '"commandMode"'
+
+    # Whether a compact line can hold a message: a user or assistant line, or a queued prompt
+    # (queued_prompt?). message_line? and meta_line? both use this, so the marks live in one place
     def message_line?(line)
-      line.include?('"type":"user"') || line.include?('"type":"assistant"')
+      line.include?('"type":"user"') || line.include?('"type":"assistant"') || line.include?(QUEUED_PROMPT_MARK)
     end
 
     # A session created by a fork (/branch etc.) holds copies of the original's lines with forkedFrom.
@@ -529,13 +548,14 @@ module SessionGrep
       rec["forkedFrom"]["sessionId"]
     end
 
-    # :meta when the line can't be a message, judged without parsing: classify only reads lines whose
-    # top-level type is user or assistant, and a JSON string can't hold a bare `"type":"user"` (its
-    # quotes would be escaped), so a compact line without either can only be meta. Lines written
-    # with spaces (no `"type":"` at all) and lines with forkedFrom (skipped rather than counted) are parsed
+    # :meta when the line can't be a message, judged without parsing: classify only finds messages in
+    # user and assistant lines and queued prompts, and a JSON string can't hold a bare `"type":"user"`
+    # (its quotes would be escaped), so a compact line without any of message_line?'s marks can only be
+    # meta. Lines written with spaces (no `"type":"` at all) and lines with forkedFrom (skipped rather
+    # than counted) are parsed
     def meta_line?(line)
       return nil unless line.include?('"type":"')
-      return nil if line.include?('"type":"user"') || line.include?('"type":"assistant"') || line.include?('"forkedFrom"')
+      return nil if message_line?(line) || line.include?('"forkedFrom"')
 
       :meta
     end

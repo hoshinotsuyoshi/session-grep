@@ -227,6 +227,52 @@ class SessionGrepTest < Minitest::Test
     assert_equal %w[human hc hc], s["hits"].map { |h| h["kind"] }
   end
 
+  # A message typed while the agent is working is logged as an attachment (queued_command), not a
+  # user line. Typed prompts are human / hc; the same shape from a subagent (isMeta) stays meta
+  def test_queued_prompt_while_working_is_a_message
+    sid = "99999999-9999-9999-9999-999999999999"
+    proj = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"))
+    queued = lambda do |prompt, ts, extra = {}|
+      { type: "attachment", cwd: CWD_B, sessionId: sid, timestamp: ts,
+        attachment: { type: "queued_command", prompt: prompt, commandMode: "prompt",
+                      origin: { kind: "human" }, timestamp: ts }.merge(extra) }
+    end
+    write_jsonl(File.join(proj, "#{sid}.jsonl"), [
+      user(CWD_B, sid, "mango を作って", "2026-10-08T00:00:00Z"),
+      queued.call("やっぱり mango は X 方式で", "2026-10-08T00:00:10Z"),
+      queued.call("<hc from=\"t1 lead\">mango の進み具合は?", "2026-10-08T00:00:20Z"),
+      queued.call("<agent-message>mango report</agent-message>", "2026-10-08T00:00:30Z",
+                  { isMeta: true, origin: { kind: "peer" } }),
+      { type: "attachment", cwd: CWD_B, sessionId: sid, timestamp: "2026-10-08T00:00:40Z",
+        attachment: { type: "queued_command", prompt: "<task-notification>mango done</task-notification>",
+                      commandMode: "task-notification" } }
+    ])
+
+    list, err, status = json_cli("mango", "--tool", "claude")
+    assert status.success?, err
+    s = list.find { |x| x["session_id"] == sid }
+    assert_equal %w[human human hc], s["hits"].map { |h| h["kind"] }
+    assert_equal "やっぱり mango は X 方式で", s["hits"][1]["text"]
+    assert_equal "2026-10-08T00:00:10Z", s["hits"][1]["ts"]
+    assert_equal 2, s["hit_counts"]["meta"]
+    assert_equal "2026-10-08T00:00:20Z", s["last_message_at"]
+
+    # Found by the default search even when only the queued prompt has the word
+    list, = json_cli("X 方式", "--tool", "claude")
+    assert_equal [sid], list.map { |x| x["session_id"] }
+
+    rows, = json_cli("--show", sid)
+    assert_equal %w[human human hc], rows.drop(1).map { |row| row["kind"] }
+
+    # A space after the key's colon: still parsed, found, and used for the last message time
+    path = File.join(proj, "#{sid}.jsonl")
+    File.write(path, JSON.generate(queued.call("papaya を先に", "2026-10-08T00:01:00Z"))
+                       .sub('"commandMode":"prompt"', '"commandMode": "prompt"') + "\n", mode: "a")
+    list, = json_cli("papaya", "--tool", "claude")
+    assert_equal [%w[human]], list.map { |x| x["hits"].map { |h| h["kind"] } }
+    assert_equal "2026-10-08T00:01:00Z", SessionGrep.last_message_at(path, SessionGrep::Claude)
+  end
+
   def test_subagent_hits_are_grouped_into_parent
     list, = json_cli("durian")
     assert_equal [SID], list.map { |s| s["session_id"] }
