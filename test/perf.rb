@@ -26,6 +26,7 @@ Dir.mktmpdir do |dir|
   logs = SyntheticLogs.generate(dir, scale: scale)
   size = Dir.glob(File.join(dir, "**", "*.jsonl")).sum { |f| File.size(f) }
   env = { "SESSION_GREP_CLAUDE_DIR" => logs[:claude_dir], "SESSION_GREP_CODEX_DIR" => logs[:codex_dir],
+          "SESSION_GREP_AGY_DIR" => File.join(dir, "antigravity-cli"),
           "TZ" => "Asia/Tokyo", "CLAUDE_CODE_SESSION_ID" => "" }
   claude_id = File.basename(Dir.glob(File.join(logs[:claude_dir], "*", "*.jsonl")).min, ".jsonl")
   cases = [%w[--help], %w[absentterm], %w[quokka], %w[zephyr], %w[--all --json zephyr], ["--show", claude_id, "--full"]]

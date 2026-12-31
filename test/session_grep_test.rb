@@ -24,6 +24,9 @@ class SessionGrepTest < Minitest::Test
   SID3 = "33333333-3333-3333-3333-333333333333"
   SID4 = "44444444-4444-4444-4444-444444444444"
   CODEX_ID = "019a0000-aaaa-7bbb-8ccc-dddddddddddd"
+  AGY_ROOT = "aaaaaaaa-1111-4111-8111-111111111111"
+  AGY_CHILD = "bbbbbbbb-2222-4222-8222-222222222222"
+  AGY_GRANDCHILD = "cccccccc-3333-4333-8333-333333333333"
   # uuids of SID's lines that the fork SID4 copies
   U1 = "aaaaaaaa-0000-4000-8000-000000000001"
   U2 = "aaaaaaaa-0000-4000-8000-000000000002"
@@ -32,6 +35,7 @@ class SessionGrepTest < Minitest::Test
     @dir = Dir.mktmpdir
     @claude = File.join(@dir, "projects")
     @codex = File.join(@dir, "codex")
+    @agy = File.join(@dir, "antigravity-cli")
     build_claude
     build_codex
   end
@@ -122,11 +126,14 @@ class SessionGrepTest < Minitest::Test
 
   # SG_BIN=/path/to/binary runs the CLI tests against a compiled binary instead of bin/session-grep.
   # Tests that call SessionGrep methods directly still exercise the Ruby script
+  def fixture_env
+    { "SESSION_GREP_CLAUDE_DIR" => @claude, "SESSION_GREP_CODEX_DIR" => @codex,
+      "SESSION_GREP_AGY_DIR" => @agy, "TZ" => "Asia/Tokyo", "CLAUDE_CODE_SESSION_ID" => "",
+      "CODEX_THREAD_ID" => "", "CODEX_SESSION_ID" => "" }
+  end
+
   def run_cli(*args, env: {})
-    env = { "SESSION_GREP_CLAUDE_DIR" => @claude, "SESSION_GREP_CODEX_DIR" => @codex,
-            "TZ" => "Asia/Tokyo", "CLAUDE_CODE_SESSION_ID" => "", "CODEX_THREAD_ID" => "",
-            "CODEX_SESSION_ID" => "" }.merge(env)
-    Open3.capture3(env, *CLI, *args)
+    Open3.capture3(fixture_env.merge(env), *CLI, *args)
   end
 
   def json_cli(*args, env: {})
@@ -147,6 +154,334 @@ class SessionGrepTest < Minitest::Test
     assert_equal 2, s["hit_counts"]["tool"]
     assert_equal 3, s["hit_counts"]["meta"] # attachment, isMeta, ai-title
     assert_equal "cd #{CWD_A} && claude --resume #{SID}", s["resume"]
+  end
+
+  def agy_path(id, name = "transcript_full.jsonl")
+    File.join(@agy, "brain", id, ".system_generated", "logs", name)
+  end
+
+  def agy_step(index, source, content, ts:, type: "GENERIC", **fields)
+    { step_index: index, source: source, type: type, content: content, created_at: ts }.merge(fields)
+  end
+
+  def write_agy_summaries
+    skip "sqlite3 is required for agy metadata fixtures" unless system("sqlite3", "-version", out: File::NULL, err: File::NULL)
+
+    FileUtils.mkdir_p(@agy)
+    db = File.join(@agy, "conversation_summaries.db")
+    sql = <<~SQL
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT,
+        last_modified_time TEXT, parent_conversation_id TEXT
+      );
+      INSERT INTO conversation_summaries VALUES
+        ('#{AGY_ROOT}', 'Example cleanup', '["file:///tmp/example%20app+main","file://localhost/tmp/example-secondary"]', NULL, NULL),
+        ('#{AGY_CHILD}', 'Example child', '[]', NULL, '#{AGY_ROOT}'),
+        ('#{AGY_GRANDCHILD}', 'Example grandchild', '[]', NULL, '#{AGY_CHILD}');
+    SQL
+    _, err, status = Open3.capture3("sqlite3", "-batch", "-init", File::NULL, db, sql)
+    assert status.success?, err
+    db
+  end
+
+  def test_agy_prefers_full_transcript_and_classifies_step_fields
+    start = "2026-10-03T01:00:00Z"
+    reply = "2026-10-03T01:00:01Z"
+    tail = "2026-10-03T01:00:02Z"
+    write_jsonl(agy_path(AGY_ROOT), [
+      agy_step(0, "USER_EXPLICIT", "例題の prompt", ts: start),
+      agy_step(1, "MODEL", "例題の full-only reply", ts: reply, type: "PLANNER_RESPONSE",
+               thinking: "例題の private reasoning", tool_calls: [{ name: "example-tool", input: "例題" }]),
+      agy_step(2, "SYSTEM_SDK", "例題の example metadata", ts: tail),
+      agy_step(3, "MODEL", "", ts: tail, tool_calls: [{ name: "other-tool" }])
+    ])
+    write_jsonl(agy_path(AGY_ROOT, "transcript.jsonl"), [
+      agy_step(0, "USER_EXPLICIT", "例題の short-only", ts: start)
+    ])
+    write_jsonl(agy_path(AGY_ROOT, "chunks/transcript_full.jsonl"), [
+      agy_step(0, "USER_EXPLICIT", "例題の chunk-only", ts: start)
+    ])
+
+    rows, err, status = json_cli("例題")
+    assert status.success?, err
+    s = rows.fetch(0)
+    assert_equal ["agy", AGY_ROOT, "例題の prompt"], s.values_at("tool", "session_id", "first_prompt")
+    assert_equal [start, reply], s.values_at("started_at", "last_message_at")
+    assert_equal [start, reply], s["hits"].map { |h| h["ts"] }
+    assert_equal %w[human agent], s["hits"].map { |h| h["kind"] }
+    assert_equal({ "human" => 1, "agent" => 1, "thinking" => 1, "tool" => 1, "meta" => 1 }, s["hit_counts"])
+    assert_equal "agy --resume #{AGY_ROOT}", s["resume"]
+    assert_equal agy_path(AGY_ROOT), s["path"]
+    assert_empty json_cli("short-only", "--tool", "agy").first
+    assert_empty json_cli("chunk-only", "--tool", "agy").first
+    assert_empty json_cli("private reasoning", "--tool", "agy").first
+    assert_equal ["thinking"], json_cli("private reasoning", "--tool", "agy", "--all").first.first["hits"].map { |h| h["kind"] }
+    assert_empty json_cli("full-only", "--tool", "codex").first
+    shown, err, status = json_cli("--show", AGY_ROOT[0, 8], "--tool", "agy", "--all", "--full")
+    assert status.success?, err
+    assert_equal %w[human agent thinking tool meta tool], shown.drop(1).map { |h| h["kind"] }
+    assert_includes shown[4]["text"], "example-tool"
+  end
+
+  def test_agy_uses_readonly_metadata_for_workspaces_and_merges_descendants
+    db = write_agy_summaries
+    contents = File.binread(db)
+    start = "2026-10-03T01:00:00Z"
+    child_time = "2026-10-04T01:00:00Z"
+    root = agy_path(AGY_ROOT, "transcript.jsonl")
+    write_jsonl(root, [agy_step(0, "USER_EXPLICIT", "root-needle", ts: start)])
+    write_jsonl(agy_path(AGY_CHILD), [agy_step(0, "MODEL", "child-needle", ts: child_time)])
+    write_jsonl(agy_path(AGY_GRANDCHILD), [agy_step(0, "MODEL", "grandchild-needle", ts: child_time)])
+    [root, agy_path(AGY_CHILD), agy_path(AGY_GRANDCHILD)].each do |path|
+      t = Time.utc(2026, 10, 5)
+      File.utime(t, t, path)
+    end
+
+    rows, err, status = json_cli("root-needle", "grandchild-needle", "--tool", "agy", "--repo", "example-secondary")
+    assert status.success?, err
+    s = rows.fetch(0)
+    assert_equal [AGY_ROOT, "Example cleanup", "/tmp/example app+main", root], s.values_at("session_id", "title", "cwd", "path")
+    assert_equal "cd /tmp/example\\ app+main && agy --resume #{AGY_ROOT}", s["resume"]
+    assert_equal [nil, AGY_GRANDCHILD], s["hits"].map { |h| h["agent_id"] }
+    assert_equal [AGY_GRANDCHILD], s["subagents"]
+    assert_equal child_time, json_cli("root-needle", "--tool", "agy").first.first["last_message_at"]
+    assert_empty json_cli("grandchild-needle", "--tool", "agy", "--no-subagents").first
+    assert_empty json_cli("grandchild-needle", "--tool", "agy", "--exclude-session", AGY_ROOT[0, 8]).first
+
+    listed, err, status = json_cli("--list", "--tool", "agy", "--since", "2026-10-04T00:00:00Z",
+                                   "--until", "2026-10-03T23:00:00Z", "--repo", "example app")
+    assert status.success?, err
+    assert_equal [AGY_ROOT], listed.map { |row| row["session_id"] }
+    assert_equal [AGY_CHILD, AGY_GRANDCHILD], listed.first["subagents"]
+    assert_empty listed.first["hits"]
+    assert_empty json_cli("--list", "--tool", "agy", "--since", "2026-10-06").first
+    assert_empty json_cli("--list", "--tool", "agy", "--until", "2026-10-02").first
+
+    shown, err, status = json_cli("--show", AGY_CHILD[0, 8], "--tool", "agy")
+    assert status.success?, err
+    assert_equal AGY_ROOT, shown.first["session_id"]
+    assert_equal [nil, AGY_CHILD, AGY_GRANDCHILD], shown.drop(1).map { |h| h["agent_id"] }
+    alone, = json_cli("--show", AGY_CHILD[0, 8], "--tool", "agy", "--no-subagents")
+    assert_equal [AGY_CHILD, "child-needle"], [alone.first["session_id"], alone.last["text"]]
+
+    File.delete(root, agy_path(AGY_CHILD))
+    orphan, = json_cli("--show", AGY_ROOT[0, 8], "--tool", "agy")
+    assert_equal [AGY_ROOT, "Example cleanup", "grandchild-needle"],
+                 [orphan.first["session_id"], orphan.first["title"], orphan.last["text"]]
+    assert_equal contents, File.binread(db)
+  end
+
+  def test_agy_works_with_an_unreadable_summary_database
+    short = agy_path(AGY_ROOT, "transcript.jsonl")
+    write_jsonl(short, [agy_step(0, "USER_EXPLICIT", "example fallback", ts: "2026-10-03T01:00:00Z")])
+    File.write(File.join(@agy, "conversation_summaries.db"), "not a SQLite database")
+
+    rows, err, status = json_cli("example fallback", "--tool", "agy")
+    assert status.success?, err
+    assert_empty err
+    assert_equal [AGY_ROOT, short, nil, nil], rows.first.values_at("session_id", "path", "title", "cwd")
+  end
+
+  def test_agy_search_does_not_require_sqlite3
+    db = write_agy_summaries
+    private_bin = File.join(@dir, "bin")
+    FileUtils.mkdir_p(private_bin)
+    rg = ENV.fetch("PATH").split(File::PATH_SEPARATOR).map { |dir| File.join(dir, "rg") }
+            .find { |path| File.file?(path) && File.executable?(path) }
+    File.symlink(rg, File.join(private_bin, "rg"))
+    write_jsonl(agy_path(AGY_ROOT), [
+      agy_step(0, "USER_EXPLICIT", "example transcript without metadata", ts: "2026-10-03T01:00:00Z")
+    ])
+
+    rows, err, status = json_cli("example transcript", "--tool", "agy", env: { "PATH" => private_bin })
+    assert status.success?, err
+    assert_empty err
+    assert_equal [AGY_ROOT, nil, nil], rows.first.values_at("session_id", "title", "cwd")
+    assert File.file?(db)
+  end
+
+  def test_agy_dir_with_glob_metacharacters
+    @agy = File.join(@dir, "example[app]")
+    transcript = agy_path(AGY_ROOT)
+    write_jsonl(transcript, [
+      agy_step(0, "USER_EXPLICIT", "example path", ts: "2026-10-03T01:00:00Z")
+    ])
+
+    rows, err, status = json_cli("example path", "--tool", "agy", "--agy-dir", @agy)
+    assert status.success?, err
+    assert_equal transcript, rows.fetch(0)["path"]
+  end
+
+  def test_unreadable_agy_brain_does_not_break_other_tools
+    skip "root can read a directory with mode 000" if Process.euid.zero?
+
+    brain = File.join(@agy, "brain")
+    FileUtils.mkdir_p(brain)
+    begin
+      File.chmod(0o000, brain)
+
+      rows, err, status = json_cli("banana", "--tool", "claude")
+      assert status.success?, err
+      assert_empty err
+      assert_equal [SID], rows.map { |row| row["session_id"] }
+
+      rows, err, status = json_cli("banana")
+      assert status.success?, err
+      assert_empty err
+      assert_equal %w[claude codex], rows.map { |row| row["tool"] }.sort
+    ensure
+      File.chmod(0o700, brain)
+    end
+  end
+
+  def test_unreadable_agy_transcripts_do_not_break_search
+    skip "root can read a file with mode 000" if Process.euid.zero?
+
+    unreadable = [agy_path(AGY_ROOT), agy_path(AGY_CHILD)]
+    unreadable.each do |path|
+      write_jsonl(path, [agy_step(0, "USER_EXPLICIT", "banana hidden", ts: "2026-10-03T01:00:00Z")])
+    end
+    fallback = agy_path(AGY_CHILD, "transcript.jsonl")
+    write_jsonl(fallback, [agy_step(0, "USER_EXPLICIT", "banana fallback", ts: "2026-10-03T01:00:00Z")])
+    begin
+      File.chmod(0o000, *unreadable)
+
+      rows, err, status = json_cli("banana")
+      assert status.success?, err
+      assert_empty err
+      assert_equal %w[agy claude codex], rows.map { |row| row["tool"] }.sort
+      assert_equal [AGY_CHILD, fallback], rows.find { |row| row["tool"] == "agy" }.values_at("session_id", "path")
+    ensure
+      File.chmod(0o600, *unreadable)
+    end
+  end
+
+  def test_agy_show_uses_the_same_representative_after_the_root_log_disappears
+    write_agy_summaries
+    first = "2026-10-03T01:00:00Z"
+    write_jsonl(agy_path(AGY_CHILD), [agy_step(0, "USER_EXPLICIT", "example child prompt", ts: first)])
+    write_jsonl(agy_path(AGY_GRANDCHILD), [
+      agy_step(0, "USER_EXPLICIT", "example grandchild prompt", ts: "2026-10-04T01:00:00Z")
+    ])
+
+    [AGY_ROOT, AGY_CHILD, AGY_GRANDCHILD].each do |id|
+      rows, err, status = json_cli("--tool", "agy", "--show", id[0, 8])
+      assert status.success?, err
+      assert_equal [AGY_ROOT, agy_path(AGY_CHILD), first, "example child prompt"],
+                   rows.fetch(0).values_at("session_id", "path", "started_at", "first_prompt"), id
+      assert_equal [AGY_CHILD, AGY_GRANDCHILD], rows.drop(1).map { |row| row["agent_id"] }, id
+    end
+  end
+
+  def test_agy_until_uses_the_earliest_child_when_the_root_log_is_missing
+    write_agy_summaries
+    early = "2026-10-01T01:00:00Z"
+    late = "2026-10-03T01:00:00Z"
+    write_jsonl(agy_path(AGY_CHILD), [agy_step(0, "USER_EXPLICIT", "example late", ts: late)])
+    write_jsonl(agy_path(AGY_GRANDCHILD), [agy_step(0, "USER_EXPLICIT", "example early", ts: early)])
+    cutoff = ["--tool", "agy", "--until", "2026-10-02"]
+
+    rows, err, status = json_cli("early", "late", *cutoff)
+    assert status.success?, err
+    assert_equal [AGY_GRANDCHILD, AGY_CHILD], rows.fetch(0)["hits"].map { |row| row["agent_id"] }
+
+    listed, err, status = json_cli("--list", *cutoff)
+    assert status.success?, err
+    assert_equal [AGY_CHILD, AGY_GRANDCHILD], listed.fetch(0)["subagents"]
+    shown, err, status = json_cli("--show", AGY_CHILD, "--tool", "agy")
+    assert status.success?, err
+    [rows, listed, shown].each do |result|
+      assert_equal [AGY_ROOT, agy_path(AGY_GRANDCHILD), early],
+                   result.fetch(0).values_at("session_id", "path", "started_at")
+    end
+    assert_empty json_cli("--list", "--tool", "agy", "--until", "2026-09-30").first
+  end
+
+  def test_agy_excludes_children_when_choosing_a_representative_for_a_missing_root
+    write_agy_summaries
+    early = "2026-10-01T01:00:00Z"
+    late = "2026-10-03T01:00:00Z"
+    write_jsonl(agy_path(AGY_CHILD), [agy_step(0, "USER_EXPLICIT", "example early", ts: early)])
+    write_jsonl(agy_path(AGY_GRANDCHILD), [agy_step(0, "USER_EXPLICIT", "example late", ts: late)])
+    args = ["--tool", "agy", "--exclude-session", AGY_CHILD[0, 8]]
+
+    rows, err, status = json_cli("--list", "--until", "2026-10-02", *args)
+    assert_equal 1, status.exitstatus, err
+    assert_empty rows
+
+    expected = [AGY_ROOT, agy_path(AGY_GRANDCHILD), late, "example late"]
+    [["late"], ["--list", "--until", "2026-10-03"]].each do |query|
+      rows, err, status = json_cli(*query, *args)
+      assert status.success?, err
+      assert_equal expected, rows.fetch(0).values_at("session_id", "path", "started_at", "first_prompt")
+    end
+  end
+
+  def test_agy_reads_a_wal_mode_database_in_a_readonly_directory
+    skip "root can create files in a directory with mode 500" if Process.euid.zero?
+
+    @agy = File.join(@dir, "example +%?# 日本語")
+    db = write_agy_summaries
+    journal, err, status = Open3.capture3("sqlite3", "-batch", "-init", File::NULL, db, "PRAGMA journal_mode=WAL")
+    assert status.success?, err
+    assert_equal "wal", journal.strip
+    sidecars = ["#{db}-wal", "#{db}-shm"]
+    sidecars.each { |path| refute File.exist?(path) }
+    bytes = File.binread(db)
+    write_jsonl(agy_path(AGY_ROOT), [
+      agy_step(0, "USER_EXPLICIT", "example database", ts: "2026-10-03T01:00:00Z")
+    ])
+
+    begin
+      File.chmod(0o500, @agy)
+      rows, err, status = json_cli("example database", "--tool", "agy", "--repo", "example-secondary")
+      assert status.success?, err
+      assert_equal "Example cleanup", rows.fetch(0)["title"]
+      sidecars.each { |path| refute File.exist?(path) }
+      assert_equal bytes, File.binread(db)
+    ensure
+      File.chmod(0o700, @agy)
+    end
+  end
+
+  def test_agy_does_not_bypass_a_rollback_journal_write_lock
+    db = write_agy_summaries
+    write_jsonl(agy_path(AGY_ROOT), [
+      agy_step(0, "USER_EXPLICIT", "example database", ts: "2026-10-03T01:00:00Z")
+    ])
+
+    Open3.popen3("sqlite3", "-batch", "-bail", "-init", File::NULL, db) do |input, output, _errors, _writer|
+      input.puts "PRAGMA journal_mode=DELETE;", "BEGIN EXCLUSIVE;",
+                 "UPDATE conversation_summaries SET title = 'Example uncommitted';", ".print locked"
+      input.flush
+      assert IO.select([output], nil, nil, 5), "sqlite3 did not report its journal mode"
+      assert_equal "delete\n", output.gets
+      assert IO.select([output], nil, nil, 5), "sqlite3 did not acquire the lock"
+      assert_equal "locked\n", output.gets
+
+      rows, err, status = json_cli("example database", "--tool", "agy")
+      assert status.success?, err
+      assert_nil rows.fetch(0)["title"]
+    end
+
+    rows, err, status = json_cli("example database", "--tool", "agy")
+    assert status.success?, err
+    assert_equal "Example cleanup", rows.fetch(0)["title"]
+  end
+
+  def test_agy_ignores_invalid_last_message_timestamps
+    valid = "2026-10-03T01:00:00Z"
+    write_jsonl(agy_path(AGY_ROOT), [
+      agy_step(0, "USER_EXPLICIT", "example start", ts: valid),
+      agy_step(1, "MODEL", "example reply", ts: "invalid")
+    ])
+
+    rows, err, status = json_cli("example", "--tool", "agy")
+    assert status.success?, err
+    assert_equal valid, rows.fetch(0)["last_message_at"]
+    shown, err, status = json_cli("--tool", "agy", "--show", AGY_ROOT)
+    assert status.success?, err
+    assert_equal valid, shown.fetch(0)["last_message_at"]
   end
 
   def test_meta_only_session_is_hidden_by_default_and_shown_with_all
@@ -917,8 +1252,7 @@ class SessionGrepTest < Minitest::Test
   # (SPINEL_GC_STRESS=1 collects without poisoning, which made it loop instead, so a time limit is kept too)
   def test_binary_keeps_values_alive_under_gc_stress
     %w[2 1].each do |stress|
-      env = { "SESSION_GREP_CLAUDE_DIR" => @claude, "SESSION_GREP_CODEX_DIR" => @codex,
-              "CLAUDE_CODE_SESSION_ID" => "", "SPINEL_GC_STRESS" => stress }
+      env = fixture_env.merge("SPINEL_GC_STRESS" => stress)
       [[%w[-e banana -e cherry --json], 1], [%w[--list --since 1d --json], 5]].each do |args, size|
         out, status = Open3.popen2(env, *CLI, *args) do |stdin, stdout, wait|
           stdin.close
@@ -1049,8 +1383,7 @@ class SessionGrepTest < Minitest::Test
       original.call(paths)
     end
     search = lambda do |*args|
-      opts, = SessionGrep.parse_args(args, env: { "SESSION_GREP_CLAUDE_DIR" => @claude,
-                                                  "SESSION_GREP_CODEX_DIR" => @codex })
+      opts, = SessionGrep.parse_args(args, env: fixture_env)
       SessionGrep.search(opts[:terms], opts)
     end
 

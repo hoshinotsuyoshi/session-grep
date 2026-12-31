@@ -1,11 +1,11 @@
 ---
 name: session-grep
-description: Search past Claude Code and codex sessions (the jsonl files in ~/.claude/projects and ~/.codex/sessions) for words, and show which session talked about what, its cwd, branch, and resume command. Use when asked "which session was that in?", "find the session where I looked into X", "search past logs for X", "I need the id for claude --resume", or when an agent wants to check past context. Also for Japanese requests such as 「あの話どのセッションでしたっけ」「前に〜を調べたセッションを探して」「過去ログから〜を探して」「claude --resume する id を知りたい」.
+description: Search past Claude Code, codex and Antigravity CLI (agy) sessions for words, and show which session talked about what, its cwd, branch, and resume command. Use when asked "which session was that in?", "find the session where I looked into X", "search past logs for X", "I need the id for claude --resume", or when an agent wants to check past context. Also for Japanese requests such as 「あの話どのセッションでしたっけ」「前に〜を調べたセッションを探して」「過去ログから〜を探して」「claude --resume する id を知りたい」.
 ---
 
 # session-grep: search past sessions
 
-`session-grep` (needs rg, and Ruby 3.4+ unless the prebuilt binary is installed) searches Claude Code and codex logs together. The tool is `bin/session-grep` in this repo or the prebuilt binary from a release, and should be on your PATH (see Install in the README). If it isn't found, check `command -v session-grep` and ask the human to install it.
+`session-grep` (needs rg, and Ruby 3.4+ unless the prebuilt binary is installed) searches Claude Code, codex and Antigravity CLI logs together. The tool is `bin/session-grep` in this repo or the prebuilt binary from a release, and should be on your PATH (see Install in the README). If it isn't found, check `command -v session-grep` and ask the human to install it.
 
 ## Usage
 
@@ -20,7 +20,8 @@ session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a 
 - Words are fixed strings, not regular expressions. `-i` ignores case. Multiple words are ANDed (every word appears somewhere in the session's shown messages, not necessarily on the same line). Non-ASCII words such as Japanese work the same way.
 - `--repo` / `--cwd`: only sessions whose cwd contains the string. Default is all repos. It matches the cwd the session started in, so a session started in another repo's cwd that touched, say, dotfiles is missed by `--repo dotfiles`. To avoid missing it, search by words without narrowing.
 - `--since` / `--until`: `--since` keeps logs modified at or after the time (`3d`, `12h`, `2w`, `2026-10-01`); `--until` keeps conversations that started at or before it (`started_at`; a log without one uses its modification time), since opening an old session with resume updates its log. Claude subagent matches use the parent log's time and codex subagent matches the root thread's start when available. A date-only `--until` includes the whole local day. Common words can take a few seconds across all logs, so narrow by time or repo.
-- `--tool claude|codex`: only one of them.
+- `--tool claude|codex|agy`: search one tool.
+- Antigravity CLI uses `sqlite3` read-only for titles, `--repo` (any local workspace), and child conversation IDs. The transcripts still work without the metadata database or `sqlite3`.
 - `--limit N`: the newest N sessions.
 - Order: sessions are oldest first by their last message (human / hc / agent), newest at the bottom. The heading time is that time too; if the log was updated later, `(log 16:10)` is added. Matching messages are in time order within a session.
 - Times are `HH:MM`. A line whose date differs from the heading or the previous line shows `MM-DD HH:MM`.
@@ -73,10 +74,12 @@ A session forked in Claude (`/branch`, `/fork`) holds copies of the original's l
 
 Matches in subagent logs (Claude's `<session>/subagents/`) are merged into the parent session with an `agent_id` (`--no-subagents` leaves them out). A codex subagent writes its own rollout file; its matches are merged into the root thread of the conversation (from `session_id` / `parent_thread_id` in its `session_meta`) with the subagent's thread id as `agent_id`, and `subagents` lists those ids. The conversation's `last_message_at` includes its subagents' messages. A codex subagent that starts with a copy of its parent's history has those messages counted again (they can appear twice). An older codex subagent log that doesn't name its parent (such as a review subagent) stays a session of its own, marked `codex:<kind>` in `subagents`.
 
+Antigravity CLI child conversations are merged under their root using `parent_conversation_id` from the summary database. `--show` accepts a root or child ID prefix and opens the merged conversation with child IDs as `agent_id`. Use `--no-subagents` to open one transcript.
+
 ## Main JSON keys
 
 `tool`, `session_id`, `cwd`, `cwd_exists`, `branch`, `started_at`, `last_message_at`, `updated_at`, `forked_from`, `title`, `first_prompt`, `hits[] {kind, ts, text, agent_id?, also_in?}`, `hit_counts`, `subagents`, `resume`, `path`.
 
 ## Resume
 
-`resume` is `cd <cwd> && claude --resume <id>` / `cd <cwd> && codex resume <id>`. When the cwd is gone (e.g. a deleted worktree), `cwd_exists` is `false`. Agents don't resume on their own; hand the command to the human.
+`resume` is `claude --resume <id>`, `codex resume <id>`, or `agy --resume <id>`, prefixed by `cd <cwd> &&` when the cwd is known. When the cwd is gone (e.g. a deleted worktree), `cwd_exists` is `false`. Agents don't resume on their own; hand the command to the human.

@@ -1,6 +1,6 @@
 # session-grep
 
-A CLI that searches past Claude Code and codex session logs (the jsonl files under `~/.claude/projects` and `~/.codex/sessions`) for words. For each matching session it prints the cwd, branch, title, first prompt, matching messages, and the command to resume it (`claude --resume <id>` / `codex resume <id>`).
+A CLI that searches past Claude Code, codex and Antigravity CLI (`agy`) session logs for words. For each matching session it prints the cwd, branch, title, first prompt, matching messages, and the command to resume it (`claude --resume <id>` / `codex resume <id>` / `agy --resume <id>`).
 
 It answers "which session was that conversation in?". It also works as a Claude Code skill.
 
@@ -8,7 +8,7 @@ It answers "which session was that conversation in?". It also works as a Claude 
 
 - Multiple words are ANDed (all of them must appear somewhere in the same session, not necessarily on the same line). The few matching lines shown per session include every word, as long as `--hits` is at least the number of words. Words that a fork matched only in lines copied from the original are shown in the original's lines when slots are left over, without that guarantee
 - By default it looks only at human input, agent replies, and messages between agents. Tool input/output and thinking are only counted (`--all` shows them too)
-- Narrow with `--repo` (substring of the cwd), `--since` / `--until`, and `--tool claude|codex`
+- Narrow with `--repo` (substring of the cwd), `--since` / `--until`, and `--tool claude|codex|agy`
 - `--json` prints JSON Lines, one session per line (for agents)
 - `--show <id>` prints one session's messages in time order (it takes no word; pipe `--show <id> --full` to `grep` to filter)
 - `--list` prints the sessions in a directory or period without a word (`hits` is empty)
@@ -20,6 +20,7 @@ It answers "which session was that conversation in?". It also works as a Claude 
 
 - [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`)
 - Either the prebuilt binary (macOS arm64, Linux x86_64) or Ruby 3.4 or later (standard library only, no gems)
+- Optional for Antigravity CLI metadata: the `sqlite3` command with `-json` support
 
 ## Install
 
@@ -53,6 +54,7 @@ session-grep maintenance --repo example-org --json       # for agents (JSON Line
 session-grep zprofile rbenv --since 2d                   # multiple words are ANDed
 session-grep --show 1234abcd                             # one session's messages in time order
 session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a directory, no word needed
+session-grep --tool agy maintenance --json               # Antigravity CLI sessions
 session-grep --help
 ```
 
@@ -63,6 +65,12 @@ Exit status is 0 when something was found, 1 when nothing was, and 2 for a usage
 When nothing is found, stderr may say why (never with `--json`): a word that appears only in the sessions' cwd, with the `--repo` to put in its place, or prompts in `~/.claude/history.jsonl` from sessions whose logs Claude Code already deleted (it removes them after `cleanupPeriodDays`, 30 days by default).
 
 `--repo` matches the cwd the session was started in. A session started in another directory that touched this repo is not included; search without `--repo` if you don't want to miss it.
+
+### Antigravity CLI
+
+Under `~/.gemini/antigravity-cli/brain`, session-grep reads each conversation's `.system_generated/logs/transcript_full.jsonl`, falling back to `transcript.jsonl`. Set `--agy-dir DIR` to use another Antigravity CLI data directory. `--since` uses the transcript's modification time and `--until` uses the first recorded timestamp of the root conversation when available.
+
+With `sqlite3`, session-grep opens `conversation_summaries.db` read-only to get titles, local workspace paths, and parent conversation IDs. `--repo` matches any local workspace path, and the first path is used for the displayed cwd and resume command. Child logs are merged under their root conversation with their IDs on matching messages. Use `--no-subagents` to leave them out of search or show one transcript on its own. If the database or command is unavailable, transcripts are searchable by their own IDs and messages.
 
 ## Use as a Claude Code skill
 
@@ -91,7 +99,7 @@ Other tools can also search past Claude Code and codex sessions.
 - [cass](https://github.com/Dicklesworthstone/coding_agent_session_search) is a TUI and CLI backed by a SQLite index. It supports more than 30 agents.
 - [recall](https://github.com/zippoxer/recall) is a full-text search TUI. It also has `recall search` for agents.
 
-session-grep builds no index (no database, no daemon) and reads the jsonl files directly with rg every time. It depends only on the Ruby standard library and rg, and the whole tool is the single file `bin/session-grep` (the prebuilt binaries are compiled from it).
+session-grep builds no index and reads the jsonl files directly with rg every time. The whole tool is the single file `bin/session-grep` (the prebuilt binaries are compiled from it).
 
 ## Contributing
 

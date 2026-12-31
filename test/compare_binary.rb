@@ -7,6 +7,7 @@
 
 require "json"
 require "open3"
+require "time"
 require "tmpdir"
 require_relative "synthetic_logs"
 
@@ -16,6 +17,15 @@ script = File.expand_path("../bin/session-grep", __dir__)
 
 Dir.mktmpdir do |dir|
   logs = SyntheticLogs.generate(dir, scale: scale)
+  agy_dir = File.join(dir, "antigravity-cli")
+  agy_id = "aaaaaaaa-2222-4222-8222-222222222222"
+  agy_log = File.join(agy_dir, "brain", agy_id, ".system_generated", "logs", "transcript_full.jsonl")
+  agy_time = Time.utc(2026, 2, 1)
+  SyntheticLogs.write(agy_log, [
+    { step_index: 0, source: "USER_EXPLICIT", type: "GENERIC", created_at: agy_time.iso8601, content: "zephyr 例題" },
+    { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: agy_time.iso8601,
+      content: "例題の結果", thinking: "zephyr example reasoning", tool_calls: [{ name: "example-tool" }] }
+  ], agy_time)
   # Prompts whose session logs are gone, next to the Claude projects dir like ~/.claude/history.jsonl
   history = [
     { display: "quince の移行", timestamp: 1_767_000_000_123, project: "/home/u/src/github.com/org-1/proj-01",
@@ -24,6 +34,7 @@ Dir.mktmpdir do |dir|
   ]
   File.write(File.join(File.dirname(logs[:claude_dir]), "history.jsonl"), history.map { |h| "#{JSON.generate(h)}\n" }.join)
   env = { "SESSION_GREP_CLAUDE_DIR" => logs[:claude_dir], "SESSION_GREP_CODEX_DIR" => logs[:codex_dir],
+          "SESSION_GREP_AGY_DIR" => agy_dir,
           "TZ" => "Asia/Tokyo", "CLAUDE_CODE_SESSION_ID" => "" }
   claude_id = File.basename(Dir.glob(File.join(logs[:claude_dir], "*", "*.jsonl")).min, ".jsonl")
   codex_id = Dir.glob(File.join(logs[:codex_dir], "sessions", "**", "*.jsonl")).min[/([0-9a-f-]{36})\.jsonl\z/, 1]
@@ -40,6 +51,8 @@ Dir.mktmpdir do |dir|
     %w[--tool codex --no-subagents zephyr],
     %w[--tool codex --json -e zephyr -e 猫柳],
     %w[--list --tool codex --json --since 2026-01-01],
+    %w[--tool agy --all --json zephyr 例題],
+    ["--tool", "agy", "--show", agy_id, "--all", "--full", "--json"],
     %w[--tool claude --no-subagents quokka],
     %w[--cwd proj-03 zephyr],
     %w[--since 2026-01-20 --until 2026-02-10 zephyr],

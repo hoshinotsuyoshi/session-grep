@@ -32,10 +32,10 @@ jobs:
         with:
           ruby-version: ${{ matrix.ruby }}
 
-      - name: Install ripgrep
+      - name: Install ripgrep and SQLite CLI
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ripgrep
+          sudo apt-get install -y -qq --no-install-recommends ripgrep sqlite3
           rg --version
 
       - name: Syntax check
@@ -73,11 +73,11 @@ jobs:
         with:
           ruby-version: "4.0"
 
-      - name: Install ripgrep
+      - name: Install ripgrep and SQLite CLI
         run: |
           if [ "$RUNNER_OS" = macOS ]; then brew install ripgrep; else
             sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends ripgrep
+            sudo apt-get install -y -qq --no-install-recommends ripgrep sqlite3
           fi
           rg --version
 

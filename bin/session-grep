@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# session-grep: search past Claude Code and codex session logs (jsonl) for words and
+# session-grep: search past Claude Code, codex and Antigravity CLI session logs (jsonl) for words and
 # print, per session, what it was about and the command to resume it.
 #
 # For speed, rg prints only the lines containing a word, and of those only lines that can be a
@@ -24,6 +24,7 @@ module SessionGrep
   VISIBLE_KINDS = %w[human hc agent].freeze
   ALL_KINDS = %w[human hc agent tool thinking meta].freeze
   MESSAGE_KINDS = %w[human hc agent].freeze
+  TOOLS = %w[claude codex agy].freeze
 
   # Claude Code user messages (strings) that are not human input
   CLAUDE_META_PREFIXES = [
@@ -107,7 +108,11 @@ module SessionGrep
     end
 
     def resume_command
-      cmd = tool == "claude" ? "claude --resume #{id}" : "codex resume #{id}"
+      cmd = case tool
+            when "claude" then "claude --resume #{id}"
+            when "agy" then "agy --resume #{id}"
+            else "codex resume #{id}"
+            end
       cwd ? "cd #{Shellwords.escape(cwd)} && #{cmd}" : cmd
     end
 
@@ -138,6 +143,14 @@ module SessionGrep
     ts && Time.parse(ts.to_s)
   rescue ArgumentError
     nil
+  end
+
+  def record_timestamp(rec, mod)
+    mod == Agy ? rec["created_at"] : rec["timestamp"]
+  end
+
+  def record_parts(rec, mod)
+    mod == Agy ? Agy.parts(rec) : [mod.classify(rec)]
   end
 
   def one_line(str)
@@ -345,22 +358,27 @@ module SessionGrep
         end
       end
       rec = parse_json(line)
-      next if rec.nil?
+      next unless rec.is_a?(Hash)
 
       next if mod.skip?(rec)
 
       origin = mod.fork_origin(rec)
       scan.fork_origin ||= origin
-      kind, text = mod.classify(rec)
-      terms = text ? matcher.found(text) : []
-      # Lines that matched only in metadata (cwd etc.), not the message body, count as meta
-      if terms.empty?
-        kind = "meta"
-        text = line
-        terms = matcher.found(line)
-      end
+      ts = record_timestamp(rec, mod)
       uuid = rec["uuid"].is_a?(String) ? rec["uuid"] : nil
-      scan.entries << Entry.new(kind, rec["timestamp"], terms, opts[:kinds].include?(kind) ? snippet(text, matcher) : nil,
+      matched = false
+      record_parts(rec, mod).each do |kind, text|
+        terms = text ? matcher.found(text) : []
+        next if terms.empty?
+
+        matched = true
+        scan.entries << Entry.new(kind, ts, terms, opts[:kinds].include?(kind) ? snippet(text, matcher) : nil,
+                                  uuid, !origin.nil?)
+      end
+      # Lines that matched only in metadata (cwd etc.), not the message body, count as meta
+      next if matched
+
+      scan.entries << Entry.new("meta", ts, found, opts[:kinds].include?("meta") ? snippet(line, matcher) : nil,
                                 uuid, !origin.nil?)
     end
     scans
@@ -541,10 +559,14 @@ module SessionGrep
           next unless mod.message_line?(l)
 
           rec = parse_json(l.dup.force_encoding(Encoding::UTF_8))
-          next unless rec
+          next unless rec.is_a?(Hash)
 
-          kind, = mod.classify(rec)
-          return rec["timestamp"] if MESSAGE_KINDS.include?(kind)
+          kind, body = mod.classify(rec)
+          next if mod == Agy && body.strip.empty?
+          next unless MESSAGE_KINDS.include?(kind)
+
+          ts = record_timestamp(rec, mod)
+          return ts if parse_ts(ts)
         end
       end
     end
@@ -982,15 +1004,247 @@ module SessionGrep
     end
   end
 
+  # ---- Antigravity CLI ----------------------------------------------------
+
+  module Agy
+    UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
+
+    module_function
+
+    # Pass explicit paths to rg so it reads the hidden directory without walking chunks.
+    def files(root)
+      brain = File.join(root, "brain")
+      return [] unless File.directory?(brain)
+
+      entries = begin
+        Dir.children(brain)
+      rescue SystemCallError
+        return []
+      end
+      entries.sort.filter_map do |id|
+        next unless id.match?(UUID)
+
+        dir = File.join(brain, id, ".system_generated", "logs")
+        full = File.join(dir, "transcript_full.jsonl")
+        short = File.join(dir, "transcript.jsonl")
+        if File.file?(full) && File.readable?(full)
+          full
+        elsif File.file?(short) && File.readable?(short)
+          short
+        end
+      end
+    end
+
+    def use_index(paths, root)
+      @index = paths.to_h { |f| [session_id(f), f] }
+      @summaries = paths.empty? ? {} : summaries(root)
+      @starts = {}
+      @groups = {}
+      @children = nil
+      @representatives = {}
+    end
+
+    def summaries(root)
+      db = File.expand_path(File.join(root, "conversation_summaries.db"))
+      return {} unless File.file?(db)
+
+      query = "SELECT conversation_id, title, workspace_uris, parent_conversation_id FROM conversation_summaries"
+      args = ["sqlite3", "-batch", "-init", File::NULL, "-readonly", "-json", db, query]
+      output = IO.popen(args, "rb", err: File::NULL, &:read)
+      unless $?.success?
+        # SQLite may need to create sidecars even in read-only mode. Retry without locking
+        # only for a WAL-mode database without an existing WAL. A rollback-journal database
+        # needs locking to avoid reading changes that an active writer hasn't committed.
+        return {} if File.exist?("#{db}-wal")
+
+        header = File.binread(db, 20)
+        return {} unless header.start_with?("SQLite format 3\0") && header.getbyte(18) == 2 && header.getbyte(19) == 2
+
+        escaped = db.b.gsub(/[^A-Za-z0-9._~\/-]/) { |byte| format("%%%02X", byte.getbyte(0)) }
+        args[-2] = "file:#{escaped}?mode=ro&immutable=1"
+        output = IO.popen(args, "rb", err: File::NULL, &:read)
+        return {} unless $?.success?
+      end
+
+      rows = SessionGrep.parse_json(output.force_encoding(Encoding::UTF_8))
+      return {} unless rows.is_a?(Array)
+
+      rows.to_h { |row| [row["conversation_id"], row] }
+    rescue SystemCallError
+      {}
+    end
+
+    def session_id(path)
+      File.basename(File.dirname(File.dirname(File.dirname(path))))
+    end
+
+    def parent_id(path)
+      summary_parent(session_id(path))
+    end
+
+    def summary_parent(id)
+      parent = @summaries.dig(id, "parent_conversation_id")
+      parent if parent.is_a?(String) && parent != id && parent.match?(UUID)
+    end
+
+    def index_path(id)
+      @index[id]
+    end
+
+    def group_key(path)
+      own = session_id(path)
+      @groups[own] ||= begin
+        id = own
+        seen = []
+        while (parent = summary_parent(id))
+          cycle = seen.index(id)
+          return seen[cycle..].min if cycle
+
+          seen << id
+          id = parent
+        end
+        id
+      end
+    end
+
+    def subagent_paths(root_id)
+      @children ||= begin
+        children = {}
+        @index.each do |id, path|
+          root = group_key(path)
+          (children[root] ||= []) << path unless id == root
+        end
+        children
+      end
+      @children[root_id] || []
+    end
+
+    # With no root log, use the earliest eligible child that recorded a start.
+    # Fall back to mtime if none of those children recorded one.
+    def conversation_path(root_id, opts = nil)
+      root = index_path(root_id)
+      return root if root
+
+      key = [root_id, opts && opts[:exclude]]
+      @representatives[key] ||= begin
+        paths = subagent_paths(root_id)
+        paths = paths.reject { |f| SessionGrep.excluded?(session_id(f), opts) } if opts
+        paths.min_by do |path|
+          started = start_time(path)
+          [started ? 0 : 1, started || File.mtime(path), path]
+        end
+      end
+    end
+
+    # The summary can list more than one local workspace. Decode file URI escapes without
+    # interpreting a literal '+' as a space.
+    def workspaces(id)
+      uris = @summaries.dig(id, "workspace_uris")
+      return [] unless uris.is_a?(String)
+
+      Array(SessionGrep.parse_json(uris)).filter_map do |uri|
+        next unless uri.is_a?(String)
+
+        path = uri[/\Afile:\/\/(?:localhost)?(\/[^?#]*)\z/i, 1]
+        next unless path
+
+        decoded = path.b.gsub(/%[0-9a-f]{2}/i) { |escape| escape[1, 2].to_i(16).chr }
+                      .force_encoding(Encoding::UTF_8)
+        decoded if decoded.valid_encoding? && !decoded.include?("\0")
+      end
+    end
+
+    def read_meta(path, session, _root)
+      session.path = path
+      session.title = @summaries.dig(session.id, "title")
+      session.cwd = workspaces(session.id).first
+      File.foreach(path) do |line|
+        rec = SessionGrep.parse_json(line)
+        next unless rec.is_a?(Hash)
+
+        session.started_at ||= rec["created_at"] if session.started_at.nil? && SessionGrep.parse_ts(rec["created_at"])
+        kind, text = classify(rec)
+        if kind == "human" && !text.strip.empty?
+          session.first_prompt ||= SessionGrep.truncate(text)
+          break if session.started_at
+        end
+      end
+    end
+
+    def start_time(path)
+      return @starts[path] if @starts.key?(path)
+
+      @starts[path] = read_start_time(path)
+    end
+
+    def read_start_time(path)
+      File.foreach(path) do |line|
+        rec = SessionGrep.parse_json(line)
+        next unless rec.is_a?(Hash)
+
+        ts = SessionGrep.parse_ts(rec["created_at"])
+        return ts if ts
+      end
+      nil
+    end
+
+    def field_text(value)
+      return value if value.is_a?(String)
+      return "" if value.nil? || value == [] || value == {}
+
+      JSON.generate(value)
+    end
+
+    def classify(rec)
+      text = field_text(rec["content"])
+      return ["tool", text] if rec["type"].to_s.start_with?("TOOL_")
+
+      case rec["source"]
+      when "USER_EXPLICIT"
+        [SessionGrep.starts_with_any?(text, HC_PREFIXES) ? "hc" : "human", text]
+      when "MODEL" then ["agent", text]
+      else ["meta", text]
+      end
+    end
+
+    # A single model step can contain a reply, thinking and tool calls.
+    def parts(rec)
+      kind, text = classify(rec)
+      parts = []
+      parts << [kind, text] unless text.empty?
+      thinking = field_text(rec["thinking"])
+      parts << ["thinking", thinking] unless thinking.empty?
+      tools = field_text(rec["tool_calls"])
+      parts << ["tool", tools] unless tools.empty?
+      parts
+    end
+
+    def message_line?(line)
+      line.include?('"USER_EXPLICIT"') || line.include?('"MODEL"')
+    end
+
+    def meta_line?(_line)
+      nil
+    end
+
+    def skip?(_rec)
+      false
+    end
+
+    def fork_origin(_rec)
+      nil
+    end
+  end
+
   # ---- Search -------------------------------------------------------------
 
   # --since looks at the log's mtime. --until looks at when the conversation started, since opening
   # an old session with resume moves its mtime; a log that doesn't say falls back to its mtime
-  def in_range?(path, opts, mod)
+  def in_range?(path, opts, mod, start_path = path)
     return false if opts[:since] && File.mtime(path) < opts[:since]
     return true unless opts[:until]
 
-    until_ok?(mod.start_time(path) || File.mtime(path), opts)
+    until_ok?(mod.start_time(start_path) || File.mtime(start_path), opts)
   end
 
   def time_in_range?(m, opts)
@@ -1041,41 +1295,23 @@ module SessionGrep
       end
     end
 
-    # A codex subagent writes its own log; its matches are grouped under the root thread of the
-    # conversation, whose log (when it exists) gives the session info
     if opts[:tools].include?("codex")
       all = Codex.files(opts[:codex_dir])
       Codex.use_index(all)
-      files = all.select { |f| in_range?(f, opts, Codex) }
-      files.reject! { |f| excluded?(Codex.session_id(f), opts) }
-      scans = {}
-      unless opts[:list]
-        scans = scan_files(files, matcher, opts, Codex)
-        files = candidate_files(scans, matcher) { |f| Codex.group_key(f) }
-      end
-      files = files.sort
-      files.reject! { |f| Codex.parent_id(f) } unless opts[:subagents]
-      files.reject! { |f| excluded?(Codex.group_key(f), opts) }
-      files.each do |path|
-        id = Codex.group_key(path)
-        s = (sessions[["codex", id]] ||= Session.new(tool: "codex", id: id))
-        if s.path.nil?
-          main = Codex.index_path(id) || path
-          Codex.read_meta(main, s, opts[:codex_dir])
-          s.updated_at = File.mtime(main)
-        end
-        child = id == Codex.session_id(path) ? nil : Codex.session_id(path)
-        if child
-          s.subagents << child
-          s.extra_paths << path
-        end
-        s.updated_at = [s.updated_at, File.mtime(path)].compact.max
-        add_hits(s, scans[path], opts, child) unless opts[:list]
-      end
+      search_conversations(sessions, all, matcher, opts, "codex", Codex, opts[:codex_dir])
+    end
+    if opts[:tools].include?("agy")
+      all = Agy.files(opts[:agy_dir])
+      Agy.use_index(all, opts[:agy_dir])
+      search_conversations(sessions, all, matcher, opts, "agy", Agy, opts[:agy_dir])
     end
 
     list = sessions.values
-    list.select! { |s| s.cwd&.include?(opts[:cwd]) } if opts[:cwd]
+    if opts[:cwd]
+      list.select! do |s|
+        s.tool == "agy" ? Agy.workspaces(s.id).any? { |d| d.include?(opts[:cwd]) } : s.cwd&.include?(opts[:cwd])
+      end
+    end
     list.reject! { |s| s.subagents.any? { |a| a.start_with?("codex:") } } unless opts[:subagents]
     # Drop sessions where the shown kinds of messages don't contain every word (--all checks all kinds).
     # --list has no words and keeps every session in range
@@ -1086,10 +1322,11 @@ module SessionGrep
     end
     list.each do |s|
       s.hits = s.hits.each_with_index.sort_by { |h, i| [h.ts.to_s, i] }.map(&:first)
-      if s.tool == "codex" && opts[:subagents]
-        s.extra_paths.concat(Codex.subagent_paths(s.id).reject { |f| excluded?(Codex.session_id(f), opts) })
+      mod = tool_module(s.tool)
+      if mod != Claude && opts[:subagents]
+        s.extra_paths.concat(mod.subagent_paths(s.id).reject { |f| excluded?(mod.session_id(f), opts) })
       end
-      s.last_message_at = latest_message_at([s.path] + s.extra_paths, s.tool == "claude" ? Claude : Codex)
+      s.last_message_at = latest_message_at([s.path] + s.extra_paths, mod)
     end
     list = list.each_with_index.sort_by { |s, i| [s.sort_time, i] }.map(&:first)
     list = merge_fork_copies(list, opts[:limit]) unless opts[:list]
@@ -1103,6 +1340,53 @@ module SessionGrep
       s.title = title.first if title
     end
     list
+  end
+
+  # A codex or agy subagent writes its own log; group its matches under the root conversation.
+  def search_conversations(sessions, all, matcher, opts, tool, mod, root)
+    files = all.select do |path|
+      next false if excluded?(mod.session_id(path), opts)
+
+      start_path = if mod == Agy && opts[:until] && opts[:subagents]
+                     Agy.conversation_path(Agy.group_key(path), opts) || path
+                   else
+                     path
+                   end
+      in_range?(path, opts, mod, start_path)
+    end
+    scans = {}
+    unless opts[:list]
+      scans = scan_files(files, matcher, opts, mod)
+      files = candidate_files(scans, matcher) { |f| mod.group_key(f) }
+    end
+    files.sort.each do |path|
+      next if !opts[:subagents] && mod.parent_id(path)
+
+      id = mod.group_key(path)
+      next if excluded?(id, opts)
+
+      s = (sessions[[tool, id]] ||= Session.new(tool: tool, id: id))
+      if s.path.nil?
+        main = (mod == Agy ? Agy.conversation_path(id, opts) : mod.index_path(id)) || path
+        mod.read_meta(main, s, root)
+        s.updated_at = File.mtime(main)
+      end
+      child = id == mod.session_id(path) ? nil : mod.session_id(path)
+      if child
+        s.subagents << child
+        s.extra_paths << path
+      end
+      s.updated_at = [s.updated_at, File.mtime(path)].compact.max
+      add_hits(s, scans[path], opts, child) unless opts[:list]
+    end
+  end
+
+  def tool_module(tool)
+    case tool
+    when "claude" then Claude
+    when "agy" then Agy
+    else Codex
+    end
   end
 
   # ---- Saying why nothing was found ---------------------------------------
@@ -1347,20 +1631,13 @@ module SessionGrep
     end
     if opts[:tools].include?("codex")
       all = Codex.files(opts[:codex_dir])
-      codex = all.select { |f| Codex.session_id(f).start_with?(id) }
-      # With subagents, one log per conversation: the ID can also be a root thread whose log is gone,
-      # found through its subagents' logs (one stands in for it)
-      if opts[:subagents]
-        Codex.use_index(all)
-        convs = {}
-        codex.each { |f| convs[Codex.group_key(f)] ||= f }
-        all.each do |f|
-          root = Codex.group_key(f)
-          convs[root] ||= f if root != Codex.session_id(f) && root.start_with?(id)
-        end
-        codex = convs.values
-      end
-      found.concat(codex.map { |f| ["codex", f] })
+      Codex.use_index(all) if opts[:subagents]
+      found.concat(find_conversation_files(id, opts, "codex", Codex, all))
+    end
+    if opts[:tools].include?("agy")
+      all = Agy.files(opts[:agy_dir])
+      Agy.use_index(all, opts[:agy_dir])
+      found.concat(find_conversation_files(id, opts, "agy", Agy, all))
     end
     raise "session not found: #{id}" if found.empty?
     raise "id matches more than one session; give a longer prefix: #{found.map(&:last).join(' ')}" if found.size > 1
@@ -1368,17 +1645,42 @@ module SessionGrep
     found.first
   end
 
+  # With subagents, a root ID can also resolve through its subagents if its own log is gone.
+  def find_conversation_files(id, opts, tool, mod, all)
+    paths = all.select { |f| mod.session_id(f).start_with?(id) }
+    if opts[:subagents]
+      conversations = {}
+      paths.each { |f| conversations[mod.group_key(f)] ||= f }
+      all.each do |f|
+        root = mod.group_key(f)
+        conversations[root] ||= f if root != mod.session_id(f) && root.start_with?(id)
+      end
+      paths = conversations.values
+    end
+    paths.map { |f| [tool, f] }
+  end
+
   def show(id, opts, io = $stdout)
     tool, path = find_session_file(id, opts)
-    mod = tool == "claude" ? Claude : Codex
+    mod = tool_module(tool)
     paths = [path]
-    if tool == "codex" && opts[:subagents]
-      paths = codex_conversation(path, opts)
+    conversation_id = mod.session_id(path)
+    if mod != Claude && opts[:subagents]
+      conversation_id = mod.group_key(path)
+      subagents = mod.subagent_paths(conversation_id).sort
+      root = (mod == Agy ? Agy.conversation_path(conversation_id) : mod.index_path(conversation_id)) || path
+      paths = [root] + subagents.reject { |f| f == root }
       path = paths.first
     end
-    s = Session.new(tool: tool, id: tool == "codex" && opts[:subagents] ? Codex.group_key(path) : mod.session_id(path))
-    tool == "claude" ? Claude.read_meta(path, s, Claude.title_map([path])) : Codex.read_meta(path, s, opts[:codex_dir])
-    s.updated_at = File.mtime(path)
+    s = Session.new(tool: tool, id: conversation_id)
+    case tool
+    when "claude" then Claude.read_meta(path, s, Claude.title_map([path]))
+    when "codex" then Codex.read_meta(path, s, opts[:codex_dir])
+    when "agy"
+      Agy.read_meta(path, s, opts[:agy_dir])
+      s.subagents = paths.map { |f| Agy.session_id(f) }.reject { |sid| sid == conversation_id }
+    end
+    s.updated_at = mod == Agy ? paths.map { |f| File.mtime(f) }.max : File.mtime(path)
     s.last_message_at = latest_message_at(paths, mod)
     if opts[:json]
       io.puts JSON.generate(s.to_h([]).except(:hits, :hit_counts))
@@ -1406,42 +1708,33 @@ module SessionGrep
     end
   end
 
-  # A codex log (root thread or subagent) and its conversation's other logs, the root's log first
-  def codex_conversation(path, opts)
-    all = Codex.files(opts[:codex_dir])
-    Codex.use_index(all)
-    root_id = Codex.group_key(path)
-    root = Codex.index_path(root_id) || path
-    rest = all.select { |f| f != root && Codex.group_key(f) == root_id }
-    [root] + rest.sort
-  end
-
   def each_show_message(paths, mod, opts)
     messages = []
     merge = paths.size > 1
     paths.each do |path|
       agent_id = mod == Claude ? Claude.agent_id(path) : nil
-      # A codex subagent's messages in its conversation carry its thread id
-      if mod == Codex
-        own = Codex.session_id(path)
-        agent_id = opts[:subagents] && Codex.group_key(path) != own ? own : nil
+      # A subagent's messages in its conversation carry its thread or conversation ID
+      if mod != Claude
+        own = mod.session_id(path)
+        agent_id = opts[:subagents] && mod.group_key(path) != own ? own : nil
       end
       File.foreach(path) do |line|
-        next if line.bytesize > 2_000_000
+        next if mod != Agy && line.bytesize > 2_000_000
 
         rec = parse_json(line)
-        next unless rec
-        next if mod == Codex && rec["type"] == "event_msg"
+        next unless rec.is_a?(Hash)
+        next if mod.skip?(rec)
 
-        kind, text = mod.classify(rec)
-        next unless opts[:kinds].include?(kind) && !text.to_s.strip.empty?
+        record_parts(rec, mod).each do |kind, text|
+          next unless opts[:kinds].include?(kind) && !text.to_s.strip.empty?
 
-        body = opts[:full] ? text.to_s : truncate(text, 400)
-        msg = Hit.new(kind: kind, ts: rec["timestamp"], text: body, agent_id: agent_id)
-        if merge
-          messages << msg
-        else
-          yield msg
+          body = opts[:full] ? text.to_s : truncate(text, 400)
+          msg = Hit.new(kind: kind, ts: record_timestamp(rec, mod), text: body, agent_id: agent_id)
+          if merge
+            messages << msg
+          else
+            yield msg
+          end
         end
       end
     end
@@ -1454,10 +1747,11 @@ module SessionGrep
 
   def parse_args(argv, env: ENV)
     opts = {
-      tools: %w[claude codex], kinds: VISIBLE_KINDS.dup, json: false, ignore_case: false,
+      tools: TOOLS, kinds: VISIBLE_KINDS.dup, json: false, ignore_case: false,
       since: nil, until: nil, cwd: nil, limit: nil, max_hits: 3, subagents: true,
       claude_dir: env.fetch("SESSION_GREP_CLAUDE_DIR", File.join(Dir.home, ".claude", "projects")),
       codex_dir: env.fetch("SESSION_GREP_CODEX_DIR", File.join(Dir.home, ".codex")),
+      agy_dir: env.fetch("SESSION_GREP_AGY_DIR", File.join(Dir.home, ".gemini", "antigravity-cli")),
       show: nil, full: false, list: false, terms: [], exclude: [], include_self: false
     }
     parser = OptionParser.new do |o|
@@ -1467,7 +1761,8 @@ module SessionGrep
                session-grep --list [--cwd SUBSTR] [--since TIME] [--until TIME] [--json]
                session-grep --show SESSION_ID [--full] [--json]
 
-        Search past Claude Code (~/.claude/projects) and codex (~/.codex/sessions) sessions
+        Search past Claude Code (~/.claude/projects), codex (~/.codex/sessions) and
+        Antigravity CLI (~/.gemini/antigravity-cli) sessions
         for WORD (a fixed string) and print, per session, the cwd, branch, title, first prompt,
         matching messages, and a resume command.
         - Multiple WORDs are ANDed (all must appear somewhere in the same session, not necessarily on one line)
@@ -1482,8 +1777,8 @@ module SessionGrep
 
       USAGE
       o.on("-e WORD", "Search word. Repeat for AND") { |v| opts[:terms] << v }
-      o.on("--tool TOOL", %w[claude codex all], "claude / codex / all (default: all)") do |v|
-        opts[:tools] = v == "all" ? %w[claude codex] : [v]
+      o.on("--tool TOOL", TOOLS + ["all"], "claude / codex / agy / all (default: all)") do |v|
+        opts[:tools] = v == "all" ? TOOLS : [v]
       end
       o.on("--cwd SUBSTR", "--repo SUBSTR",
            "Only sessions whose cwd contains SUBSTR (e.g. example-org).",
@@ -1514,6 +1809,7 @@ module SessionGrep
       o.on("--full", "With --show, don't truncate messages") { opts[:full] = true }
       o.on("--claude-dir DIR", "Default: ~/.claude/projects") { |v| opts[:claude_dir] = v }
       o.on("--codex-dir DIR", "Default: ~/.codex") { |v| opts[:codex_dir] = v }
+      o.on("--agy-dir DIR", "Default: ~/.gemini/antigravity-cli") { |v| opts[:agy_dir] = v }
     end
     rest = parser.parse(argv)
     opts[:terms].concat(rest)
