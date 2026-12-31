@@ -91,6 +91,10 @@ Other tools can also search past Claude Code and codex sessions.
 
 session-grep builds no index (no database, no daemon) and reads the jsonl files directly with rg every time. It depends only on the Ruby standard library and rg, and the whole tool is the single file `bin/session-grep` (the prebuilt binaries are compiled from it).
 
+## Contributing
+
+This repository does not accept pull requests; they are turned off on GitHub.
+
 ## License
 
 MIT
