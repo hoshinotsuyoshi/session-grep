@@ -746,6 +746,26 @@ module SessionGrep
       end
     end
 
+    # When the conversation started (for --until): the timestamp of the first line with a cwd, the
+    # line read_meta takes started_at from. nil when no such line has one. Kept per path, since every
+    # subagent log of a session asks for the parent's
+    def start_time(path)
+      @start ||= {}
+      return @start[path] if @start.key?(path)
+
+      @start[path] = read_start_time(path)
+    end
+
+    def read_start_time(path)
+      File.foreach(path) do |line|
+        next if line.bytesize > 200_000 || !line.include?('"cwd"') || title_line?(line)
+
+        rec = SessionGrep.parse_json(line)
+        return SessionGrep.parse_ts(rec["timestamp"]) if rec && rec["cwd"]
+      end
+      nil
+    end
+
     # Get the sessionId from the path (file name = sessionId; for subagents, the parent directory name)
     def session_id(path)
       parent = parent_path(path)
@@ -810,6 +830,24 @@ module SessionGrep
     def use_index(paths)
       @index = paths.to_h { |f| [session_id(f), f] }
       @children = nil
+    end
+
+    # When the conversation started (for --until): the root thread's session_meta timestamp, since a
+    # subagent's matches are shown under the root. nil when the log doesn't say
+    def start_time(path)
+      root = index_path(group_key(path)) || path
+      @start ||= {}
+      return @start[root] if @start.key?(root)
+
+      # The first line that isn't blank (read_meta skips blank lines too)
+      line = File.open(root, "rb") do |f|
+        l = f.gets
+        l = f.gets while l && l.strip.empty?
+        l
+      end.to_s.force_encoding(Encoding::UTF_8)
+      rec = SessionGrep.parse_json(line)
+      p = rec.is_a?(Hash) && rec["type"] == "session_meta" ? rec["payload"] : nil
+      @start[root] = p.is_a?(Hash) ? SessionGrep.parse_ts(p["timestamp"]) : nil
     end
 
     def index_path(id)
@@ -946,14 +984,23 @@ module SessionGrep
 
   # ---- Search -------------------------------------------------------------
 
-  def in_range?(path, opts)
-    time_in_range?(File.mtime(path), opts)
+  # --since looks at the log's mtime. --until looks at when the conversation started, since opening
+  # an old session with resume moves its mtime; a log that doesn't say falls back to its mtime
+  def in_range?(path, opts, mod)
+    return false if opts[:since] && File.mtime(path) < opts[:since]
+    return true unless opts[:until]
+
+    until_ok?(mod.start_time(path) || File.mtime(path), opts)
   end
 
   def time_in_range?(m, opts)
     return false if opts[:since] && m < opts[:since]
     return true unless opts[:until]
 
+    until_ok?(m, opts)
+  end
+
+  def until_ok?(m, opts)
     opts[:until_exclusive] ? m < opts[:until] : m <= opts[:until]
   end
 
@@ -972,7 +1019,7 @@ module SessionGrep
       files.reject! { |f| Claude.parent_path(f) } unless opts[:subagents]
       files.reject! { |f| excluded?(Claude.session_id(f), opts) }
       if opts[:since] || opts[:until]
-        files.select! { |f| in_range?(Claude.metadata_path(f), opts) }
+        files.select! { |f| in_range?(Claude.metadata_path(f), opts, Claude) }
       end
       scans = {}
       unless opts[:list]
@@ -999,7 +1046,7 @@ module SessionGrep
     if opts[:tools].include?("codex")
       all = Codex.files(opts[:codex_dir])
       Codex.use_index(all)
-      files = all.select { |f| in_range?(f, opts) }
+      files = all.select { |f| in_range?(f, opts, Codex) }
       files.reject! { |f| excluded?(Codex.session_id(f), opts) }
       scans = {}
       unless opts[:list]
@@ -1442,7 +1489,7 @@ module SessionGrep
            "Only sessions whose cwd contains SUBSTR (e.g. example-org).",
            "Matched against the cwd the session started in, so sessions started elsewhere are not included") { |v| opts[:cwd] = v }
       o.on("--since TIME", "Only logs updated at or after TIME (3d, 12h, 2w, 2026-10-01)") { |v| opts[:since] = parse_time(v) }
-      o.on("--until TIME", "Only logs updated at or before TIME (dates include the whole day)") do |v|
+      o.on("--until TIME", "Only conversations started at or before TIME (dates include the whole day)") do |v|
         time = parse_time(v)
         opts[:until_exclusive] = date_only?(v)
         opts[:until] = opts[:until_exclusive] ? next_midnight(time) : time

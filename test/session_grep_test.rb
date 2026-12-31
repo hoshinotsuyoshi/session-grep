@@ -318,7 +318,7 @@ class SessionGrepTest < Minitest::Test
     assert_equal 2, list.size
   end
 
-  def test_subagent_time_filters_use_parent_mtime
+  def test_subagent_since_uses_parent_mtime
     proj = File.join(@claude, CWD_A.gsub(/[^A-Za-z0-9]/, "-"))
     parent = File.join(proj, "#{SID}.jsonl")
     child = File.join(proj, SID, "subagents", "agent-afable-1.jsonl")
@@ -327,24 +327,93 @@ class SessionGrepTest < Minitest::Test
     File.utime(recent, recent, parent)
     File.utime(old, old, child)
 
-    list, err, status = json_cli("cherry", "durian", "--since", "2026-12-18", "--until", "2026-12-20")
+    list, err, status = json_cli("cherry", "durian", "--since", "2026-12-18")
     assert status.success?, err
     assert_equal [SID], list.map { |session| session["session_id"] }
     assert_equal %w[hc human], list.first["hits"].map { |hit| hit["kind"] }
 
-    list, _, status = json_cli("durian", "--until", "2026-12-20T23:59:59+09:00")
+    File.utime(old, old, parent)
+    File.utime(recent, recent, child)
+    list, _, status = json_cli("durian", "--since", "2026-12-18")
     assert_equal 1, status.exitstatus
     assert_empty list
+  end
 
-    midnight = Time.iso8601("2026-12-21T00:00:00+09:00")
-    File.utime(midnight, midnight, parent)
-    list, _, status = json_cli("durian", "--until", "2026-12-20")
-    assert_equal 1, status.exitstatus
-    assert_empty list
-
-    list, err, status = json_cli("durian", "--until", "2026-12-21T00:00:00+09:00")
+  # Opening an old session with resume and closing it moves its mtime, so --until looks at when the
+  # conversation started (the timestamp of its first line with a cwd, the same as started_at)
+  def test_until_uses_claude_start_time
+    now = Time.now
+    Dir.glob(File.join(@claude, "**", "*.jsonl")).each { |f| File.utime(now, now, f) }
+    # SID started 2026-10-01 09:00 JST, SID3 23:00 JST the same day, SID2 on 10-02
+    list, err, status = json_cli("durian", "--until", "2026-10-01")
     assert status.success?, err
-    assert_equal [SID], list.map { |session| session["session_id"] }
+    assert_equal [SID], list.map { |s| s["session_id"] }
+    assert_equal "2026-10-01T00:00:00Z", list.first["started_at"]
+    assert_equal [SID3], json_cli("grape", "--until", "2026-10-01").first.map { |s| s["session_id"] }
+    assert_equal [SID3], json_cli("grape", "--until", "2026-10-01T23:00:00+09:00").first.map { |s| s["session_id"] }
+    assert_empty json_cli("grape", "--until", "2026-10-01T22:59:59+09:00").first
+    assert_empty json_cli("apple", "--all", "--until", "2026-10-01").first
+    list, = json_cli("--list", "--tool", "claude", "--until", "2026-10-01")
+    assert_equal [SID, SID3, SID4].sort, list.map { |s| s["session_id"] }.sort
+
+    # An mtime before --until doesn't let in a session that started after it
+    old = Time.iso8601("2026-09-01T00:00:00Z")
+    Dir.glob(File.join(@claude, "**", "*.jsonl")).each { |f| File.utime(old, old, f) }
+    assert_empty json_cli("apple", "--all", "--until", "2026-09-30").first
+  end
+
+  # A log that never says its cwd (so no start time) falls back to its mtime
+  def test_until_falls_back_to_mtime_without_start_time
+    sid = "55555555-5555-5555-5555-555555555555"
+    path = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"), "#{sid}.jsonl")
+    write_jsonl(path, [{ type: "user", sessionId: sid, timestamp: "2026-10-01T00:00:00Z",
+                         message: { role: "user", content: "papaya の話" } }])
+    old = Time.iso8601("2026-09-01T00:00:00Z")
+    File.utime(old, old, path)
+    assert_equal [sid], json_cli("papaya", "--until", "2026-09-02").first.map { |s| s["session_id"] }
+    assert_empty json_cli("papaya", "--until", "2026-08-31").first
+  end
+
+  # The start time is read the way started_at is: a Claude ai-title line is skipped, and so are
+  # blank lines before codex's session_meta
+  def test_until_start_time_matches_started_at
+    sid = "55555555-5555-5555-5555-555555555555"
+    path = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"), "#{sid}.jsonl")
+    write_jsonl(path, [{ type: "ai-title", aiTitle: "papaya", cwd: CWD_B, timestamp: "2026-10-01T00:00:00Z" },
+                       user(CWD_B, sid, "papaya の話", "2026-10-04T00:00:00Z")])
+    assert_equal "2026-10-04T00:00:00Z", json_cli("papaya").first.first["started_at"]
+    assert_empty json_cli("papaya", "--until", "2026-10-03").first
+
+    codex = Dir.glob(File.join(@codex, "sessions", "**", "*.jsonl")).first
+    File.write(codex, "\n" + File.read(codex))
+    late = Time.iso8601("2026-10-05T00:00:00Z")
+    File.utime(late, late, codex)
+    list, = json_cli("banana", "--tool", "codex", "--until", "2026-10-03")
+    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+  end
+
+  # codex: the start is session_meta's payload.timestamp, and a subagent's log goes by the root
+  # thread's start, as its matches are shown under the root
+  def test_until_uses_codex_start_time
+    child = write_codex(CODEX_CHILD, "04", { session_id: CODEX_ID, parent_thread_id: CODEX_ID,
+                                             source: { subagent: { thread_spawn: { parent_thread_id: CODEX_ID, depth: 1 } } } },
+                        [["user", "kiwi を調べて"]])
+    now = Time.now
+    Dir.glob(File.join(@codex, "**", "*.jsonl")).each { |f| File.utime(now, now, f) }
+    # The root started 2026-10-03 10:00 JST, the child 2026-10-04
+    list, err, status = json_cli("banana", "--tool", "codex", "--until", "2026-10-03")
+    assert status.success?, err
+    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+    assert_empty json_cli("banana", "--tool", "codex", "--until", "2026-10-02").first
+    list, = json_cli("kiwi", "--tool", "codex", "--until", "2026-10-03")
+    assert_equal [CODEX_ID], list.map { |s| s["session_id"] }
+    assert_equal [CODEX_CHILD], list.first["subagents"]
+    assert_empty json_cli("kiwi", "--tool", "codex", "--until", "2026-10-02").first
+
+    # --since still looks at each log's mtime
+    old = Time.iso8601("2026-10-05T00:00:00Z")
+    File.utime(old, old, child)
+    assert_empty json_cli("kiwi", "--tool", "codex", "--since", "1d").first
   end
 
   def test_ignore_case
