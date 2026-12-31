@@ -30,6 +30,17 @@ jobs:
         with:
           ruby-version: "4.0"
 
+      # Fails before the long build when VERSION in bin/session-grep wasn't bumped for this tag
+      - name: Check the tag against VERSION
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          got=$(ruby bin/session-grep --version)
+          if [ "$got" != "session-grep ${TAG#v}" ]; then
+            echo "::error::tag $TAG doesn't match '$got': set VERSION in bin/session-grep"
+            exit 1
+          fi
+
       - name: Install ripgrep and SQLite CLI
         run: |
           if [ "$RUNNER_OS" = macOS ]; then brew install ripgrep; else
@@ -60,6 +71,16 @@ jobs:
             ldd "$RUNNER_TEMP/session-grep"
             echo "Newest glibc symbol version needed:"
             objdump -T "$RUNNER_TEMP/session-grep" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+          fi
+
+      - name: Check the binary's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          got=$("$RUNNER_TEMP/session-grep" --version)
+          if [ "$got" != "session-grep ${TAG#v}" ]; then
+            echo "::error::the binary prints '$got', not session-grep ${TAG#v}"
+            exit 1
           fi
 
       - name: Test the binary

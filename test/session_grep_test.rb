@@ -1338,6 +1338,17 @@ class SessionGrepTest < Minitest::Test
     assert_match(/--list/, out)
   end
 
+  # --version prints the version from bin/session-grep (the release checks it against the tag)
+  def test_version
+    out, err, status = run_cli("--version")
+    assert_equal 0, status.exitstatus
+    assert_equal "session-grep #{SessionGrep::VERSION}\n", out
+    assert_equal "", err
+    assert_match(/\A\d+\.\d+\.\d+\z/, SessionGrep::VERSION)
+    out, = run_cli("--help")
+    assert_match(/--version/, out)
+  end
+
   # Non-ASCII search words work, alone and ANDed with ASCII words
   def test_non_ascii_terms
     list, = json_cli("対応済み", "--tool", "claude")

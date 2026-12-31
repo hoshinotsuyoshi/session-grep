@@ -55,6 +55,7 @@ session-grep zprofile rbenv --since 2d                   # multiple words are AN
 session-grep --show 1234abcd                             # one session's messages in time order
 session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a directory, no word needed
 session-grep --tool agy maintenance --json               # Antigravity CLI sessions
+session-grep --version                                   # e.g. session-grep 0.1.7
 session-grep --help
 ```
 
@@ -90,6 +91,10 @@ ruby test/perf.rb /path/to/session-grep                       # timings; fails i
 ```
 
 Tested with Ruby 3.4.4 and 4.0.7.
+
+## Release
+
+Set `VERSION` in `bin/session-grep` to the new version, commit, and push a tag `v` + that version (e.g. `v0.1.8`). The release workflow fails if the tag and `--version` of the script or the binary differ.
 
 ## Similar tools
 

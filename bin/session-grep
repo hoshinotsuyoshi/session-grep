@@ -20,6 +20,8 @@ require "shellwords"
 require "time"
 
 module SessionGrep
+  # Bump this before tagging a release: the release workflow fails when the tag (vX.Y.Z) differs
+  VERSION = "0.1.7"
   SNIPPET_WIDTH = 160
   VISIBLE_KINDS = %w[human hc agent].freeze
   ALL_KINDS = %w[human hc agent tool thinking meta].freeze
@@ -1752,7 +1754,7 @@ module SessionGrep
       claude_dir: env.fetch("SESSION_GREP_CLAUDE_DIR", File.join(Dir.home, ".claude", "projects")),
       codex_dir: env.fetch("SESSION_GREP_CODEX_DIR", File.join(Dir.home, ".codex")),
       agy_dir: env.fetch("SESSION_GREP_AGY_DIR", File.join(Dir.home, ".gemini", "antigravity-cli")),
-      show: nil, full: false, list: false, terms: [], exclude: [], include_self: false
+      show: nil, full: false, list: false, terms: [], exclude: [], include_self: false, version: false
     }
     parser = OptionParser.new do |o|
       o.banner = <<~USAGE
@@ -1810,6 +1812,9 @@ module SessionGrep
       o.on("--claude-dir DIR", "Default: ~/.claude/projects") { |v| opts[:claude_dir] = v }
       o.on("--codex-dir DIR", "Default: ~/.codex") { |v| opts[:codex_dir] = v }
       o.on("--agy-dir DIR", "Default: ~/.gemini/antigravity-cli") { |v| opts[:agy_dir] = v }
+      # OptionParser's built-in --version looks for a top-level Version constant, which the script
+      # doesn't define and the Spinel binary resolved to Gem::Version
+      o.on("--version", "Print the version and exit") { opts[:version] = true }
     end
     rest = parser.parse(argv)
     opts[:terms].concat(rest)
@@ -1825,6 +1830,10 @@ module SessionGrep
 
   def main(argv)
     opts, = parse_args(argv)
+    if opts[:version]
+      puts "session-grep #{VERSION}"
+      return 0
+    end
     if opts[:show]
       # --show prints the whole session; a WORD would be silently ignored
       raise "--show takes no WORD; pipe --show ID --full to grep, or drop --show to search" unless opts[:terms].empty?
