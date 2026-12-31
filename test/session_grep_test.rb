@@ -955,6 +955,52 @@ class SessionGrepTest < Minitest::Test
     assert_equal "new title", list.find { |s| s["session_id"] == sid }["title"]
   end
 
+  # Titles are looked up only for the sessions left after the AND check and --limit: not for files
+  # that matched only in meta (SID2) or only in copied fork lines (SID4)
+  def test_titles_are_read_only_for_the_sessions_printed
+    calls = []
+    original = SessionGrep::Claude.method(:title_map)
+    # remove before defining, so that ruby -w doesn't warn about redefining
+    SessionGrep::Claude.singleton_class.send(:remove_method, :title_map)
+    SessionGrep::Claude.define_singleton_method(:title_map) do |paths|
+      calls << paths.map { |p| File.basename(p, ".jsonl") }
+      original.call(paths)
+    end
+    search = lambda do |*args|
+      opts, = SessionGrep.parse_args(args, env: { "SESSION_GREP_CLAUDE_DIR" => @claude,
+                                                  "SESSION_GREP_CODEX_DIR" => @codex })
+      SessionGrep.search(opts[:terms], opts)
+    end
+
+    list = search.call("banana")
+    assert_equal [[SID]], calls
+    assert_equal [["claude", SID, "banana 対応"], ["codex", CODEX_ID, "banana レビュー"]],
+                 list.map { |s| [s.tool, s.id, s.title] }.sort
+
+    old_sid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    new_sid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    dir = File.join(@claude, CWD_B.gsub(/[^A-Za-z0-9]/, "-"))
+    write_jsonl(File.join(dir, "#{old_sid}.jsonl"), [user(CWD_B, old_sid, "kiwi 古い方", "2026-10-08T00:00:00Z"),
+                                                    { type: "ai-title", aiTitle: "old kiwi", sessionId: old_sid }])
+    write_jsonl(File.join(dir, "#{new_sid}.jsonl"), [user(CWD_B, new_sid, "kiwi 新しい方", "2026-10-09T00:00:00Z"),
+                                                    { type: "ai-title", aiTitle: "new kiwi", sessionId: new_sid }])
+    calls.clear
+    list = search.call("--tool", "claude", "--limit", "1", "kiwi")
+    assert_equal [[new_sid]], calls
+    assert_equal ["new kiwi"], list.map(&:title)
+
+    # A match only in a subagent log still gets the parent's title
+    calls.clear
+    list = search.call("--tool", "claude", "durian")
+    assert_equal [[SID]], calls
+    assert_equal ["banana 対応"], list.map(&:title)
+  ensure
+    if original
+      SessionGrep::Claude.singleton_class.send(:remove_method, :title_map)
+      SessionGrep::Claude.define_singleton_method(:title_map, original)
+    end
+  end
+
   # A null aiTitle on the last ai-title line clears the title, as when every line was read
   def test_title_null_on_last_line
     sid = "77777777-7777-7777-7777-777777777777"

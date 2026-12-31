@@ -908,14 +908,13 @@ module SessionGrep
         files = candidate_files(scans, matcher) { |f| Claude.session_id(f) }
       end
       files = files.sort
-      meta_paths = files.to_h { |f| [f, Claude.metadata_path(f)] }
-      titles = Claude.title_map(meta_paths.values.uniq)
       files.each do |path|
         id = Claude.session_id(path)
         s = (sessions[["claude", id]] ||= Session.new(tool: "claude", id: id))
         if s.path.nil?
-          meta_path = meta_paths[path]
-          Claude.read_meta(meta_path, s, titles)
+          meta_path = Claude.metadata_path(path)
+          # The title is read later (see the end of this method)
+          Claude.read_meta(meta_path, s, {})
           s.updated_at = File.mtime(meta_path)
         end
         s.updated_at = [s.updated_at, File.mtime(path)].compact.max
@@ -958,6 +957,14 @@ module SessionGrep
     list = list.each_with_index.sort_by { |s, i| [s.sort_time, i] }.map(&:first)
     list = merge_fork_copies(list, opts[:limit]) unless opts[:list]
     list = list.last(opts[:limit]) if opts[:limit]
+    # Titles are used neither for narrowing nor for the order, so the ai-title lines, which can be
+    # anywhere in a file, are looked up only in the files of the sessions left
+    claude = list.select { |s| s.tool == "claude" }
+    titles = Claude.title_map(claude.map(&:path).uniq)
+    claude.each do |s|
+      title = titles[s.path]
+      s.title = title.first if title
+    end
     list
   end
 
