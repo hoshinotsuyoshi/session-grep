@@ -90,7 +90,7 @@ ruby test/compare_binary.rb /path/to/session-grep             # same output as t
 ruby test/perf.rb /path/to/session-grep                       # timings; fails if the binary is over 1.5x slower
 ```
 
-Tested with Ruby 3.4.4 and 4.0.7.
+Tested with Ruby 3.4.13, 4.0.7 and 4.1.0.
 
 ## Release
 

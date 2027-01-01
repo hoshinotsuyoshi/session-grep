@@ -2,7 +2,7 @@
 
 # Run: ruby test/session_grep_test.rb
 #      SG_BIN=/path/to/session-grep ruby test/session_grep_test.rb  (against a compiled binary)
-# Run it on both Ruby 3.4.4 and 4.0.7 (RBENV_VERSION=3.4.4 ruby ...)
+# Run it on Ruby 3.4, 4.0 and 4.1, as CI does (README "Tested with" lists the patch versions)
 #
 # The fixtures are partly Japanese on purpose: real logs are in the user's language.
 

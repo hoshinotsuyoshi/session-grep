@@ -21,14 +21,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The lowest version the README requires (Ruby 3.4+) and the latest. setup-ruby installs the latest patch of each
-        ruby: ["3.4", "4.0"]
+        # The lowest version the README requires (Ruby 3.4+) and the newer ones. setup-ruby installs the latest patch of each
+        ruby: ["3.4", "4.0", "4.1"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: ruby/setup-ruby@b3aaceaef7e0ee231b499e7b5f49c03fc1d32199 # v1.338.0
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
         with:
           ruby-version: ${{ matrix.ruby }}
 
@@ -69,9 +69,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 2 # to see whether a pull request changes .spinel-version or the script
 
-      - uses: ruby/setup-ruby@b3aaceaef7e0ee231b499e7b5f49c03fc1d32199 # v1.338.0
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
         with:
-          ruby-version: "4.0"
+          ruby-version: "4.1"
 
       - name: Install ripgrep and SQLite CLI
         run: |
