@@ -342,47 +342,55 @@ module SessionGrep
     gate = !opts[:kinds].include?("meta")
     files = files_with_all_terms(files, matcher, opts[:ignore_case], mod)
     rg_lines(files, matcher.terms, opts[:ignore_case]) do |file, line|
-      scan = (scans[file] ||= FileScan.new)
-      found = matcher.found(line)
-      # rg -i and Ruby's downcase can disagree on a non-ASCII word. With one word, rg's match says which
-      found = matcher.terms if found.empty? && matcher.terms.size == 1
-      scan.terms.merge(found)
-      next unless matcher.any?(line)
-
-      if gate
-        verdict = mod.meta_line?(line)
-        next if verdict == :skip
-
-        if verdict == :meta && complete_json?(line)
-          scan.entries << Entry.new("meta", nil, matcher.found(line), nil, mod.line_uuid(line))
-          next
-        end
-      end
-      rec = parse_json(line)
-      next unless rec.is_a?(Hash)
-
-      next if mod.skip?(rec)
-
-      origin = mod.fork_origin(rec)
-      scan.fork_origin ||= origin
-      ts = record_timestamp(rec, mod)
-      uuid = rec["uuid"].is_a?(String) ? rec["uuid"] : nil
-      matched = false
-      record_parts(rec, mod).each do |kind, text|
-        terms = text ? matcher.found(text) : []
-        next if terms.empty?
-
-        matched = true
-        scan.entries << Entry.new(kind, ts, terms, opts[:kinds].include?(kind) ? snippet(text, matcher) : nil,
-                                  uuid, !origin.nil?)
-      end
-      # Lines that matched only in metadata (cwd etc.), not the message body, count as meta
-      next if matched
-
-      scan.entries << Entry.new("meta", ts, found, opts[:kinds].include?("meta") ? snippet(line, matcher) : nil,
-                                uuid, !origin.nil?)
+      scan_line((scans[file] ||= FileScan.new), line, matcher, opts, mod, gate)
     end
     scans
+  end
+
+  # Judge one line rg printed. gate: meta isn't shown, so lines mod.meta_line? calls meta aren't parsed
+  def scan_line(scan, line, matcher, opts, mod, gate)
+    found = matcher.found(line)
+    # rg -i and Ruby's downcase can disagree on a non-ASCII word. With one word, rg's match says which
+    found = matcher.terms if found.empty? && matcher.terms.size == 1
+    scan.terms.merge(found)
+    return unless matcher.any?(line)
+
+    if gate
+      verdict = mod.meta_line?(line)
+      return if verdict == :skip
+
+      if verdict == :meta && complete_json?(line)
+        scan.entries << Entry.new("meta", nil, matcher.found(line), nil, mod.line_uuid(line))
+        return
+      end
+    end
+    rec = parse_json(line)
+    return unless rec.is_a?(Hash)
+    return if mod.skip?(rec)
+
+    scan_record(scan, rec, line, found, matcher, opts, mod)
+  end
+
+  # Add a parsed line's parts with a word to scan, or the line as meta when none of them has one
+  def scan_record(scan, rec, line, found, matcher, opts, mod)
+    origin = mod.fork_origin(rec)
+    scan.fork_origin ||= origin
+    ts = record_timestamp(rec, mod)
+    uuid = rec["uuid"].is_a?(String) ? rec["uuid"] : nil
+    matched = false
+    record_parts(rec, mod).each do |kind, text|
+      terms = text ? matcher.found(text) : []
+      next if terms.empty?
+
+      matched = true
+      scan.entries << Entry.new(kind, ts, terms, opts[:kinds].include?(kind) ? snippet(text, matcher) : nil,
+                                uuid, !origin.nil?)
+    end
+    # Lines that matched only in metadata (cwd etc.), not the message body, count as meta
+    return if matched
+
+    scan.entries << Entry.new("meta", ts, found, opts[:kinds].include?("meta") ? snippet(line, matcher) : nil,
+                              uuid, !origin.nil?)
   end
 
   # A line counted as meta without parsing must still look like a whole JSON object, since a line
@@ -642,28 +650,8 @@ module SessionGrep
         # Injected skill bodies, compact summaries, etc.
         return ["meta", text_of(content)] if rec["isMeta"] || rec["isCompactSummary"]
 
-        if content.is_a?(String)
-          [user_text_kind(content), content]
-        elsif content.is_a?(Array) && content.any? { |c| c.is_a?(Hash) && c["type"] == "tool_result" }
-          ["tool", text_of(content)]
-        else
-          # In the desktop app and elsewhere, a <system-reminder> text block precedes human input.
-          # Classify what remains without it; if nothing remains, it is meta
-          blocks = Array(content)
-          rest = blocks.reject do |c|
-            c.is_a?(Hash) && c["type"] == "text" && SessionGrep.starts_with_any?(c["text"], META_PREFIXES)
-          end
-          return ["meta", text_of(blocks)] if rest.empty?
-
-          [user_text_kind(text_of(rest)), text_of(rest)]
-        end
-      when ASSISTANT_TYPE
-        types = Array(content).map { |c| c.is_a?(Hash) ? c["type"] : nil }
-        if types.include?("text") then ["agent", text_of(content)]
-        elsif types.include?("tool_use") then ["tool", text_of(content)]
-        elsif types.include?("thinking") then ["thinking", text_of(content)]
-        else ["meta", text_of(content)]
-        end
+        classify_user(content)
+      when ASSISTANT_TYPE then classify_assistant(content)
       when ATTACHMENT_TYPE
         a = rec["attachment"]
         return ["meta", nil] unless queued_prompt?(a)
@@ -672,6 +660,33 @@ module SessionGrep
         [user_text_kind(text), text]
       else
         ["meta", nil]
+      end
+    end
+
+    def classify_user(content)
+      if content.is_a?(String)
+        [user_text_kind(content), content]
+      elsif content.is_a?(Array) && content.any? { |c| c.is_a?(Hash) && c["type"] == "tool_result" }
+        ["tool", text_of(content)]
+      else
+        # In the desktop app and elsewhere, a <system-reminder> text block precedes human input.
+        # Classify what remains without it; if nothing remains, it is meta
+        blocks = Array(content)
+        rest = blocks.reject do |c|
+          c.is_a?(Hash) && c["type"] == "text" && SessionGrep.starts_with_any?(c["text"], META_PREFIXES)
+        end
+        return ["meta", text_of(blocks)] if rest.empty?
+
+        [user_text_kind(text_of(rest)), text_of(rest)]
+      end
+    end
+
+    def classify_assistant(content)
+      types = Array(content).map { |c| c.is_a?(Hash) ? c["type"] : nil }
+      if types.include?("text") then ["agent", text_of(content)]
+      elsif types.include?("tool_use") then ["tool", text_of(content)]
+      elsif types.include?("thinking") then ["thinking", text_of(content)]
+      else ["meta", text_of(content)]
       end
     end
 
@@ -1288,36 +1303,8 @@ module SessionGrep
   # notes collects lines that explain why nothing was found (see cwd_only_notes)
   def search(terms, opts, notes = [])
     sessions = {}
-    ic = opts[:ignore_case]
-    matcher = Matcher.new(terms, ic)
-
-    if opts[:tools].include?("claude")
-      files = Claude.files(opts[:claude_dir], opts[:cwd])
-      files.reject! { |f| Claude.parent_path(f) } unless opts[:subagents]
-      files.reject! { |f| excluded?(Claude.session_id(f), opts) }
-      if opts[:since] || opts[:until]
-        files.select! { |f| in_range?(Claude.metadata_path(f), opts, Claude) }
-      end
-      scans = {}
-      unless opts[:list]
-        scans = scan_files(files, matcher, opts, Claude)
-        files = candidate_files(scans, matcher) { |f| Claude.session_id(f) }
-      end
-      files = files.sort
-      files.each do |path|
-        id = Claude.session_id(path)
-        s = (sessions[["claude", id]] ||= Session.new(tool: "claude", id: id))
-        if s.path.nil?
-          meta_path = Claude.metadata_path(path)
-          # The title is read later (see the end of this method)
-          Claude.read_meta(meta_path, s, {})
-          s.updated_at = File.mtime(meta_path)
-        end
-        s.updated_at = [s.updated_at, File.mtime(path)].compact.max
-        add_hits(s, scans[path], opts, Claude.agent_id(path)) unless opts[:list]
-      end
-    end
-
+    matcher = Matcher.new(terms, opts[:ignore_case])
+    search_claude(sessions, matcher, opts) if opts[:tools].include?("claude")
     if opts[:tools].include?("codex")
       all = Codex.files(opts[:codex_dir])
       Codex.use_index(all)
@@ -1329,40 +1316,80 @@ module SessionGrep
       search_conversations(sessions, all, matcher, opts, "agy", Agy, opts[:agy_dir])
     end
 
-    list = sessions.values
+    list = narrow_sessions(sessions.values, terms, opts, notes)
+    list.each { |s| finish_session(s, opts) }
+    list = list.each_with_index.sort_by { |s, i| [s.sort_time, i] }.map(&:first)
+    list = merge_fork_copies(list, opts[:limit]) unless opts[:list]
+    list = list.last(opts[:limit]) if opts[:limit]
+    add_claude_titles(list)
+    list
+  end
+
+  # Claude Code logs: one file per session, and its subagents' files under the session's directory
+  def search_claude(sessions, matcher, opts)
+    files = Claude.files(opts[:claude_dir], opts[:cwd])
+    files.reject! { |f| Claude.parent_path(f) } unless opts[:subagents]
+    files.reject! { |f| excluded?(Claude.session_id(f), opts) }
+    if opts[:since] || opts[:until]
+      files.select! { |f| in_range?(Claude.metadata_path(f), opts, Claude) }
+    end
+    scans = {}
+    unless opts[:list]
+      scans = scan_files(files, matcher, opts, Claude)
+      files = candidate_files(scans, matcher) { |f| Claude.session_id(f) }
+    end
+    files = files.sort
+    files.each do |path|
+      id = Claude.session_id(path)
+      s = (sessions[["claude", id]] ||= Session.new(tool: "claude", id: id))
+      if s.path.nil?
+        meta_path = Claude.metadata_path(path)
+        # The title is read later (add_claude_titles)
+        Claude.read_meta(meta_path, s, {})
+        s.updated_at = File.mtime(meta_path)
+      end
+      s.updated_at = [s.updated_at, File.mtime(path)].compact.max
+      add_hits(s, scans[path], opts, Claude.agent_id(path)) unless opts[:list]
+    end
+  end
+
+  # Keep the sessions in --cwd, without codex subagents listed on their own under --no-subagents, and
+  # whose shown kinds of messages contain every word (--all checks all kinds). --list has no words and
+  # keeps every session in range. When none is left, notes says why if it can
+  def narrow_sessions(list, terms, opts, notes)
     if opts[:cwd]
       list.select! do |s|
         s.tool == "agy" ? Agy.workspaces(s.id).any? { |d| d.include?(opts[:cwd]) } : s.cwd&.include?(opts[:cwd])
       end
     end
     list.reject! { |s| s.subagents.any? { |a| a.start_with?("codex:") } } unless opts[:subagents]
-    # Drop sessions where the shown kinds of messages don't contain every word (--all checks all kinds).
-    # --list has no words and keeps every session in range
-    unless opts[:list]
-      before = list.dup
-      list.select! { |s| s.hits.any? && terms.all? { |t| s.terms.include?(t) } }
-      notes.concat(cwd_only_notes(before, terms, opts)) if list.empty?
+    return list if opts[:list]
+
+    before = list.dup
+    list.select! { |s| s.hits.any? && terms.all? { |t| s.terms.include?(t) } }
+    notes.concat(cwd_only_notes(before, terms, opts)) if list.empty?
+    list
+  end
+
+  # Put a session's hits in time order and find its last message (in its subagents' logs too)
+  def finish_session(s, opts)
+    s.hits = s.hits.each_with_index.sort_by { |h, i| [h.ts.to_s, i] }.map(&:first)
+    mod = tool_module(s.tool)
+    if mod != Claude && opts[:subagents]
+      s.extra_paths.concat(mod.subagent_paths(s.id).reject { |f| excluded?(mod.session_id(f), opts) })
     end
-    list.each do |s|
-      s.hits = s.hits.each_with_index.sort_by { |h, i| [h.ts.to_s, i] }.map(&:first)
-      mod = tool_module(s.tool)
-      if mod != Claude && opts[:subagents]
-        s.extra_paths.concat(mod.subagent_paths(s.id).reject { |f| excluded?(mod.session_id(f), opts) })
-      end
-      s.last_message_at = latest_message_at([s.path] + s.extra_paths, mod)
-    end
-    list = list.each_with_index.sort_by { |s, i| [s.sort_time, i] }.map(&:first)
-    list = merge_fork_copies(list, opts[:limit]) unless opts[:list]
-    list = list.last(opts[:limit]) if opts[:limit]
-    # Titles are used neither for narrowing nor for the order, so the ai-title lines, which can be
-    # anywhere in a file, are looked up only in the files of the sessions left
+    s.last_message_at = latest_message_at([s.path] + s.extra_paths, mod)
+  end
+
+  # Titles are used neither for narrowing nor for the order, so the ai-title lines, which can be
+  # anywhere in a file, are looked up only in the files of the sessions left
+  def add_claude_titles(list)
     claude = list.select { |s| s.tool == "claude" }
     titles = Claude.title_map(claude.map(&:path).uniq)
     claude.each do |s|
       title = titles[s.path]
       s.title = title.first if title
     end
-    list
   end
 
   # A codex or agy subagent writes its own log; group its matches under the root conversation.
@@ -1479,6 +1506,25 @@ module SessionGrep
     return [] unless File.file?(path)
 
     matcher = Matcher.new(terms, opts[:ignore_case])
+    gone = history_groups(path, terms, matcher, opts).select { |g| terms.all? { |t| g.terms.include?(t) } }
+    return [] if gone.empty?
+
+    gone = gone.each_with_index.sort_by { |g, i| [g.time, i] }.map(&:first)
+    home = Dir.home
+    notes = ["session-grep: no session logs match, but #{path.sub(home, '~')} has prompts with every word " \
+             "from sessions whose logs are gone (Claude Code deletes logs older than cleanupPeriodDays, " \
+             "30 days by default). They can't be resumed; the time and directory may lead to the work:"]
+    notes << "  (+#{gone.size - HISTORY_SHOWN} older)" if gone.size > HISTORY_SHOWN
+    gone.last(HISTORY_SHOWN).each do |g|
+      notes << "  #{g.time.localtime.strftime('%Y-%m-%d %H:%M')}  #{g.project.sub(home, '~')}  " \
+               "#{g.sid ? g.sid[0, 8] : '?'}  #{snippet(g.text, matcher, 100)}"
+    end
+    notes
+  end
+
+  # The prompts in history.jsonl with a word, in range, from sessions whose log is gone, grouped by
+  # session (a prompt without sessionId is a group of its own). Each group keeps its latest prompt
+  def history_groups(path, terms, matcher, opts)
     live = Claude.files(opts[:claude_dir], nil).to_set { |f| Claude.session_id(f) }
     groups = {}
     n = 0
@@ -1506,20 +1552,7 @@ module SessionGrep
         g.text = rec["display"]
       end
     end
-    gone = groups.values.select { |g| terms.all? { |t| g.terms.include?(t) } }
-    return [] if gone.empty?
-
-    gone = gone.each_with_index.sort_by { |g, i| [g.time, i] }.map(&:first)
-    home = Dir.home
-    notes = ["session-grep: no session logs match, but #{path.sub(home, '~')} has prompts with every word " \
-             "from sessions whose logs are gone (Claude Code deletes logs older than cleanupPeriodDays, " \
-             "30 days by default). They can't be resumed; the time and directory may lead to the work:"]
-    notes << "  (+#{gone.size - HISTORY_SHOWN} older)" if gone.size > HISTORY_SHOWN
-    gone.last(HISTORY_SHOWN).each do |g|
-      notes << "  #{g.time.localtime.strftime('%Y-%m-%d %H:%M')}  #{g.project.sub(home, '~')}  " \
-               "#{g.sid ? g.sid[0, 8] : '?'}  #{snippet(g.text, matcher, 100)}"
-    end
-    notes
+    groups.values
   end
 
   # The latest last message of several logs (a codex conversation and its subagents)
@@ -1541,46 +1574,52 @@ module SessionGrep
   end
 
   def print_text(list, opts, io = $stdout)
-    home = Dir.home
     terms = opts[:terms].uniq
-    # The words each session doesn't show in its own lines: a fork's copies are shown in the original
-    # session only (with "also in"), so the original's lines should show them
+    missing = missing_terms(list, terms)
+    list.each { |s| print_session(s, opts, terms, missing, io) }
+  end
+
+  # The words each session doesn't show in its own lines: a fork's copies are shown in the original
+  # session only (with "also in"), so the original's lines should show them. { session id => words }
+  def missing_terms(list, terms)
     missing = {}
     list.each do |s|
       own = s.hits.flat_map { |h| h.terms || [] }
       left = terms.reject { |t| own.include?(t) }
       missing[s.id] = left unless left.empty?
     end
-    list.each do |s|
-      cwd = s.cwd ? s.cwd.sub(home, "~") : "?"
-      head = s.sort_time.localtime
-      date = head.strftime("%Y-%m-%d")
-      line = "#{head.strftime('%Y-%m-%d %H:%M')}  #{s.tool}  #{cwd}  #{s.branch}"
-      # Also show the log's mtime if it is later than the last message (the log grew from tool runs or waiting)
-      if s.last_message_at && s.updated_at && s.updated_at - head >= 60
-        line += "  (log #{stamp(s.updated_at, date).first})"
-      end
-      io.puts line
-      io.puts "  title: #{s.title}" if s.title
-      io.puts "  fork of: #{s.forked_from}" if s.forked_from
-      io.puts "  first: #{s.first_prompt}" if s.first_prompt
-      shown = shown_hits(s.hits, terms, opts[:max_hits], missing)
-      prev = date
-      shown.each do |h|
-        who = h.agent_id ? "#{h.kind}@#{h.agent_id[0, 20]}" : h.kind
-        time, prev = stamp(h.ts, prev)
-        also = h.also_in ? "  (also in #{h.also_in.join(', ')})" : ""
-        io.puts "  [#{who} #{time}] #{h.text}#{also}"
-      end
-      rest = s.hits.size - shown.size
-      hidden = s.counts.reject { |k, _| opts[:kinds].include?(k) }.reject { |k, _| k == "meta" }
-      extra = []
-      extra << "+#{rest} more" if rest.positive?
-      extra << hidden.map { |k, n| "#{n} in #{k}" }.join(", ") unless hidden.empty?
-      io.puts "  (#{extra.join('; ')})" unless extra.empty?
-      io.puts "  resume: #{s.resume_command}"
-      io.puts
+    missing
+  end
+
+  def print_session(s, opts, terms, missing, io)
+    cwd = s.cwd ? s.cwd.sub(Dir.home, "~") : "?"
+    head = s.sort_time.localtime
+    date = head.strftime("%Y-%m-%d")
+    line = "#{head.strftime('%Y-%m-%d %H:%M')}  #{s.tool}  #{cwd}  #{s.branch}"
+    # Also show the log's mtime if it is later than the last message (the log grew from tool runs or waiting)
+    if s.last_message_at && s.updated_at && s.updated_at - head >= 60
+      line += "  (log #{stamp(s.updated_at, date).first})"
     end
+    io.puts line
+    io.puts "  title: #{s.title}" if s.title
+    io.puts "  fork of: #{s.forked_from}" if s.forked_from
+    io.puts "  first: #{s.first_prompt}" if s.first_prompt
+    shown = shown_hits(s.hits, terms, opts[:max_hits], missing)
+    prev = date
+    shown.each do |h|
+      who = h.agent_id ? "#{h.kind}@#{h.agent_id[0, 20]}" : h.kind
+      time, prev = stamp(h.ts, prev)
+      also = h.also_in ? "  (also in #{h.also_in.join(', ')})" : ""
+      io.puts "  [#{who} #{time}] #{h.text}#{also}"
+    end
+    rest = s.hits.size - shown.size
+    hidden = s.counts.reject { |k, _| opts[:kinds].include?(k) }.reject { |k, _| k == "meta" }
+    extra = []
+    extra << "+#{rest} more" if rest.positive?
+    extra << hidden.map { |k, n| "#{n} in #{k}" }.join(", ") unless hidden.empty?
+    io.puts "  (#{extra.join('; ')})" unless extra.empty?
+    io.puts "  resume: #{s.resume_command}"
+    io.puts
   end
 
   # The hits text output shows: with several words, first the hits that show words not yet shown
@@ -1686,34 +1725,10 @@ module SessionGrep
   def show(id, opts, io = $stdout)
     tool, path = find_session_file(id, opts)
     mod = tool_module(tool)
-    paths = [path]
-    conversation_id = mod.session_id(path)
-    if mod != Claude && opts[:subagents]
-      conversation_id = mod.group_key(path)
-      subagents = mod.subagent_paths(conversation_id).sort
-      root = (mod == Agy ? Agy.conversation_path(conversation_id) : mod.index_path(conversation_id)) || path
-      paths = [root] + subagents.reject { |f| f == root }
-      path = paths.first
-    end
-    s = Session.new(tool: tool, id: conversation_id)
-    case tool
-    when "claude" then Claude.read_meta(path, s, Claude.title_map([path]))
-    when "codex" then Codex.read_meta(path, s, opts[:codex_dir])
-    when "agy"
-      Agy.read_meta(path, s, opts[:agy_dir])
-      s.subagents = paths.map { |f| Agy.session_id(f) }.reject { |sid| sid == conversation_id }
-    end
-    s.updated_at = mod == Agy ? paths.map { |f| File.mtime(f) }.max : File.mtime(path)
-    s.last_message_at = latest_message_at(paths, mod)
-    if opts[:json]
-      io.puts JSON.generate(s.to_h([]).except(:hits, :hit_counts))
-    else
-      io.puts "#{tool}  #{s.id}  #{s.cwd}  #{s.branch}"
-      io.puts "  title: #{s.title}" if s.title
-      io.puts "  fork of: #{s.forked_from}" if s.forked_from
-      io.puts "  resume: #{s.resume_command}"
-      io.puts
-    end
+    conversation_id, paths = show_paths(path, mod, opts)
+    path = paths.first
+    s = show_session(tool, conversation_id, paths, opts)
+    print_show_header(s, opts, io)
     if tool == "claude" && opts[:subagents] && !Claude.parent_path(path)
       paths.concat(Dir.glob(File.join(path.delete_suffix(".jsonl"), "subagents", "*.jsonl")))
     end
@@ -1728,6 +1743,46 @@ module SessionGrep
         who = msg.agent_id ? "#{msg.kind}@#{msg.agent_id}" : msg.kind
         io.puts "[#{who} #{time}] #{msg.text}"
       end
+    end
+  end
+
+  # [the id to show, the logs to read (the one with the metadata first)]. A codex or agy conversation
+  # is shown from its root with its subagents' logs
+  def show_paths(path, mod, opts)
+    return [mod.session_id(path), [path]] unless mod != Claude && opts[:subagents]
+
+    conversation_id = mod.group_key(path)
+    subagents = mod.subagent_paths(conversation_id).sort
+    root = (mod == Agy ? Agy.conversation_path(conversation_id) : mod.index_path(conversation_id)) || path
+    [conversation_id, [root] + subagents.reject { |f| f == root }]
+  end
+
+  # The session --show prints the heading of, read from paths.first
+  def show_session(tool, conversation_id, paths, opts)
+    path = paths.first
+    mod = tool_module(tool)
+    s = Session.new(tool: tool, id: conversation_id)
+    case tool
+    when "claude" then Claude.read_meta(path, s, Claude.title_map([path]))
+    when "codex" then Codex.read_meta(path, s, opts[:codex_dir])
+    when "agy"
+      Agy.read_meta(path, s, opts[:agy_dir])
+      s.subagents = paths.map { |f| Agy.session_id(f) }.reject { |sid| sid == conversation_id }
+    end
+    s.updated_at = mod == Agy ? paths.map { |f| File.mtime(f) }.max : File.mtime(path)
+    s.last_message_at = latest_message_at(paths, mod)
+    s
+  end
+
+  def print_show_header(s, opts, io)
+    if opts[:json]
+      io.puts JSON.generate(s.to_h([]).except(:hits, :hit_counts))
+    else
+      io.puts "#{s.tool}  #{s.id}  #{s.cwd}  #{s.branch}"
+      io.puts "  title: #{s.title}" if s.title
+      io.puts "  fork of: #{s.forked_from}" if s.forked_from
+      io.puts "  resume: #{s.resume_command}"
+      io.puts
     end
   end
 
