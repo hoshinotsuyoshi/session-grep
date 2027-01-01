@@ -37,7 +37,7 @@ install -m 755 session-grep-*-darwin-arm64/session-grep ~/.local/bin/session-gre
 
 On Linux, use `'*-linux-x86_64.tar.gz'` and `sha256sum --ignore-missing -c SHA256SUMS`. The Linux binary links glibc dynamically and needs glibc 2.35 or later (Ubuntu 22.04, Debian 12 and newer).
 
-The binary is compiled from `bin/session-grep` with [Spinel](https://github.com/matz/spinel) (the version is in `.spinel-version`), and CI checks that it gives the same output as the script. It starts in about 4 ms instead of about 40 ms, and `--show` is about 2x faster, but searches are only 1.0-1.6x faster: most of their time goes to rg and to parsing the lines it prints. Searches with the binary are 1.3-2.8x faster than with v0.1.1's, which read whole files after rg had found them. (Measured on about 2.2 GB of real logs on macOS arm64 with Ruby 3.4.4 and 4.0.7: logs in the page cache, median of 7 runs, 7 sets of arguments.) [docs/performance.md](docs/performance.md) has the details and what was tried.
+The binary is compiled from `bin/session-grep` and the files in `lib/` it loads with [Spinel](https://github.com/matz/spinel) (the version is in `.spinel-version`), and CI checks that it gives the same output as the script. It starts in about 4 ms instead of about 40 ms, and `--show` is about 2x faster, but searches are only 1.0-1.6x faster: most of their time goes to rg and to parsing the lines it prints. Searches with the binary are 1.3-2.8x faster than with v0.1.1's, which read whole files after rg had found them. (Measured on about 2.2 GB of real logs on macOS arm64 with Ruby 3.4.4 and 4.0.7: logs in the page cache, median of 7 runs, 7 sets of arguments.) [docs/performance.md](docs/performance.md) has the details and what was tried.
 
 ### From source (Ruby)
 
@@ -45,6 +45,8 @@ The binary is compiled from `bin/session-grep` with [Spinel](https://github.com/
 git clone https://github.com/hoshinotsuyoshi/session-grep.git
 ln -s "$PWD/session-grep/bin/session-grep" ~/.local/bin/session-grep   # anywhere on your PATH
 ```
+
+Keep the clone: the script loads the files in `lib/` next to it.
 
 ## Usage
 
@@ -55,7 +57,7 @@ session-grep zprofile rbenv --since 2d                   # multiple words are AN
 session-grep --show 1234abcd                             # one session's messages in time order
 session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a directory, no word needed
 session-grep --tool agy maintenance --json               # Antigravity CLI sessions
-session-grep --version                                   # e.g. session-grep 0.1.7
+session-grep --version                                   # e.g. session-grep 0.1.8
 session-grep --help
 ```
 
@@ -94,7 +96,7 @@ Tested with Ruby 3.4.13, 4.0.7 and 4.1.0.
 
 ## Release
 
-Set `VERSION` in `bin/session-grep` to the new version, commit, and push a tag `v` + that version (e.g. `v0.1.8`). The release workflow fails if the tag and `--version` of the script or the binary differ.
+Set `VERSION` in `lib/session_grep.rb` to the new version, commit, and push a tag `v` + that version (e.g. `v0.1.8`). The release workflow fails if the tag and `--version` of the script or the binary differ.
 
 ## Similar tools
 
@@ -104,7 +106,7 @@ Other tools can also search past Claude Code and codex sessions.
 - [cass](https://github.com/Dicklesworthstone/coding_agent_session_search) is a TUI and CLI backed by a SQLite index. It supports more than 30 agents.
 - [recall](https://github.com/zippoxer/recall) is a full-text search TUI. It also has `recall search` for agents.
 
-session-grep builds no index and reads the jsonl files directly with rg every time. The whole tool is the single file `bin/session-grep` (the prebuilt binaries are compiled from it).
+session-grep builds no index and reads the jsonl files directly with rg every time. The whole tool is `bin/session-grep` and the files in `lib/` it loads, using only the standard library (the prebuilt binaries are compiled from them).
 
 ## Contributing
 

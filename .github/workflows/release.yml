@@ -30,14 +30,14 @@ jobs:
         with:
           ruby-version: "4.1"
 
-      # Fails before the long build when VERSION in bin/session-grep wasn't bumped for this tag
+      # Fails before the long build when VERSION in lib/session_grep.rb wasn't bumped for this tag
       - name: Check the tag against VERSION
         env:
           TAG: ${{ github.ref_name }}
         run: |
           got=$(ruby bin/session-grep --version)
           if [ "$got" != "session-grep ${TAG#v}" ]; then
-            echo "::error::tag $TAG doesn't match '$got': set VERSION in bin/session-grep"
+            echo "::error::tag $TAG doesn't match '$got': set VERSION in lib/session_grep.rb"
             exit 1
           fi
 

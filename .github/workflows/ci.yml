@@ -42,7 +42,7 @@ jobs:
         run: |
           ruby -v
           ruby -wc bin/session-grep
-          for f in test/*.rb; do ruby -wc "$f"; done
+          for f in lib/session_grep.rb lib/session_grep/*.rb test/*.rb; do ruby -wc "$f"; done
 
       - name: Test (fail on Ruby warnings)
         run: |
@@ -53,7 +53,7 @@ jobs:
             exit 1
           fi
 
-  # The same tests against a binary compiled from bin/session-grep with Spinel (see .spinel-version).
+  # The same tests against a binary compiled from bin/session-grep (and the lib/ it loads) with Spinel (see .spinel-version).
   # macOS only on manual runs: macOS minutes cost more, and it is easy to try on a Mac by hand.
   binary:
     name: binary (${{ matrix.os }})
@@ -118,14 +118,14 @@ jobs:
         run: ruby test/compare_binary.rb "$RUNNER_TEMP/session-grep"
 
       # Timing on shared runners varies, so only on manual runs and on pull requests that change
-      # the Spinel version or the script. It fails only when the binary is over 1.5x slower.
+      # the Spinel version or the script (bin/session-grep, lib/). It fails only when the binary is over 1.5x slower.
       - name: Check whether to time
         id: perf
         env:
           EVENT: ${{ github.event_name }}
         run: |
           if [ "$EVENT" = workflow_dispatch ] ||
-             { [ "$EVENT" = pull_request ] && ! git diff --quiet HEAD^1 HEAD -- .spinel-version bin/session-grep; }; then
+             { [ "$EVENT" = pull_request ] && ! git diff --quiet HEAD^1 HEAD -- .spinel-version bin/session-grep lib; }; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 

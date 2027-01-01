@@ -1338,7 +1338,7 @@ class SessionGrepTest < Minitest::Test
     assert_match(/--list/, out)
   end
 
-  # --version prints the version from bin/session-grep (the release checks it against the tag)
+  # --version prints VERSION from lib/session_grep.rb (the release checks it against the tag)
   def test_version
     out, err, status = run_cli("--version")
     assert_equal 0, status.exitstatus

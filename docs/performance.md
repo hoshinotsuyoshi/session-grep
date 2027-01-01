@@ -15,7 +15,7 @@ These notes record where a search spends its time, what was tried to make it fas
 
 There is no script in the repo for real logs, because their size and content differ on every machine. To repeat a table:
 
-1. Get the binaries to compare with `gh release download <tag> --pattern '*-darwin-arm64.tar.gz' --pattern SHA256SUMS`, and the script for a tag with `git show <tag>:bin/session-grep`.
+1. Get the binaries to compare with `gh release download <tag> --pattern '*-darwin-arm64.tar.gz' --pattern SHA256SUMS`, and the script for a tag with `git show <tag>:bin/session-grep`. For a tag whose script loads the files in `lib/`, check out the whole tag instead (`git worktree add <dir> <tag>`).
 2. Run each configuration once per set of arguments to warm the page cache. Then run them alternately N times, and take the median of each. Set `CLAUDE_CODE_SESSION_ID` to your own session, or to empty, so that every configuration searches the same files.
 3. Check that the outputs are identical before comparing times. Use `--until` a few minutes in the past, so that logs being written do not change between runs.
 
