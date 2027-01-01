@@ -28,18 +28,8 @@ module SessionGrep
   MESSAGE_KINDS = %w[human hc agent].freeze
   TOOLS = %w[claude codex agy].freeze
 
-  # Claude Code user messages (strings) that are not human input
-  CLAUDE_META_PREFIXES = [
-    "<task-notification>", "<local-command-", "<bash-stdout>", "<bash-stderr>",
-    "<system-reminder>", "<user-prompt-submit-hook>"
-  ].freeze
-  # Messages between agents (e.g. SendMessage)
+  # Messages between agents (e.g. SendMessage), in any tool (user_text_kind)
   HC_PREFIXES = ["<hc from=", "<hc>", "<teammate-message", "Another Claude session sent a"].freeze
-  # codex role=user messages that codex injected
-  CODEX_META_PREFIXES = [
-    "# AGENTS.md instructions", "<environment_context>", "<user_instructions>",
-    "<turn_aborted>", "<user_shell_command>"
-  ].freeze
 
   # uuid: the line's uuid (a fork copies lines with the same uuid). also_in: the other sessions that
   # hold the same line, shown with it. terms: the words in the message, used to choose which hits
@@ -221,6 +211,15 @@ module SessionGrep
   def starts_with_any?(text, prefixes)
     t = text.to_s.lstrip
     prefixes.any? { |p| t.start_with?(p) }
+  end
+
+  # The kind of a user message's text: meta when the tool injected it (meta_prefixes, from the tool's
+  # module), hc for a message between agents, else human. Every tool judges user text here
+  def user_text_kind(text, meta_prefixes)
+    return "meta" if starts_with_any?(text, meta_prefixes)
+    return "hc" if starts_with_any?(text, HC_PREFIXES)
+
+    "human"
   end
 
   # Turn "3d", "12h", "2w", or "2026-10-01" into a Time
@@ -578,6 +577,21 @@ module SessionGrep
   # ---- Claude Code --------------------------------------------------------
 
   module Claude
+    # Which lines can hold a message, in one place. classify reads messages only from these record
+    # types (an attachment only when it is a queued prompt, see queued_prompt?), and message_line? /
+    # meta_line? look for MESSAGE_MARKS in a compact line without parsing it. A queued prompt is
+    # marked by its key only: its value may follow a space, and queued_prompt? judges it after parsing
+    USER_TYPE = "user"
+    ASSISTANT_TYPE = "assistant"
+    ATTACHMENT_TYPE = "attachment"
+    MESSAGE_MARKS = ['"type":"user"', '"type":"assistant"', '"commandMode"'].freeze
+    # User text that is not human input (user_text_kind), and the wrapper pasted text comes in
+    META_PREFIXES = [
+      "<task-notification>", "<local-command-", "<bash-stdout>", "<bash-stderr>",
+      "<system-reminder>", "<user-prompt-submit-hook>"
+    ].freeze
+    PASTED_OPEN = /\A\s*<pasted_content id="\d+">/
+
     module_function
 
     # Regexp that narrows project directory names from a cwd substring.
@@ -624,12 +638,12 @@ module SessionGrep
       msg = rec["message"].is_a?(Hash) ? rec["message"] : {}
       content = msg["content"]
       case rec["type"]
-      when "user"
+      when USER_TYPE
         # Injected skill bodies, compact summaries, etc.
         return ["meta", text_of(content)] if rec["isMeta"] || rec["isCompactSummary"]
 
         if content.is_a?(String)
-          classify_user_text(content)
+          [user_text_kind(content), content]
         elsif content.is_a?(Array) && content.any? { |c| c.is_a?(Hash) && c["type"] == "tool_result" }
           ["tool", text_of(content)]
         else
@@ -637,27 +651,25 @@ module SessionGrep
           # Classify what remains without it; if nothing remains, it is meta
           blocks = Array(content)
           rest = blocks.reject do |c|
-            c.is_a?(Hash) && c["type"] == "text" && SessionGrep.starts_with_any?(c["text"], CLAUDE_META_PREFIXES)
+            c.is_a?(Hash) && c["type"] == "text" && SessionGrep.starts_with_any?(c["text"], META_PREFIXES)
           end
           return ["meta", text_of(blocks)] if rest.empty?
 
-          kind, = classify_user_text(text_of(rest))
-          [kind, text_of(rest)]
+          [user_text_kind(text_of(rest)), text_of(rest)]
         end
-      when "assistant"
+      when ASSISTANT_TYPE
         types = Array(content).map { |c| c.is_a?(Hash) ? c["type"] : nil }
         if types.include?("text") then ["agent", text_of(content)]
         elsif types.include?("tool_use") then ["tool", text_of(content)]
         elsif types.include?("thinking") then ["thinking", text_of(content)]
         else ["meta", text_of(content)]
         end
-      when "attachment"
+      when ATTACHMENT_TYPE
         a = rec["attachment"]
         return ["meta", nil] unless queued_prompt?(a)
 
         text = text_of(a["prompt"])
-        kind, = classify_user_text(text)
-        [kind, text]
+        [user_text_kind(text), text]
       else
         ["meta", nil]
       end
@@ -670,21 +682,14 @@ module SessionGrep
         attachment["commandMode"] == "prompt" && !attachment["isMeta"]
     end
 
-    def classify_user_text(text)
-      unwrapped = text.sub(/\A\s*<pasted_content id="\d+">/, "")
-      return ["meta", text] if SessionGrep.starts_with_any?(unwrapped, CLAUDE_META_PREFIXES)
-      return ["hc", text] if SessionGrep.starts_with_any?(unwrapped, HC_PREFIXES)
-
-      ["human", text]
+    # The kind of user text, judged without the wrapper of pasted text
+    def user_text_kind(text)
+      SessionGrep.user_text_kind(text.sub(PASTED_OPEN, ""), META_PREFIXES)
     end
 
-    # Only the key: its value may follow a space, and queued_prompt? judges it after parsing
-    QUEUED_PROMPT_MARK = '"commandMode"'
-
-    # Whether a compact line can hold a message: a user or assistant line, or a queued prompt
-    # (queued_prompt?). message_line? and meta_line? both use this, so the marks live in one place
+    # Whether a compact line can hold a message (MESSAGE_MARKS)
     def message_line?(line)
-      line.include?('"type":"user"') || line.include?('"type":"assistant"') || line.include?(QUEUED_PROMPT_MARK)
+      MESSAGE_MARKS.any? { |m| line.include?(m) }
     end
 
     # Every line is read. A fork's copies are told apart later by uuid (merge_fork_copies)
@@ -763,7 +768,7 @@ module SessionGrep
           session.started_at ||= rec["timestamp"]
         end
         session.branch ||= rec["gitBranch"]
-        next unless session.first_prompt.nil? && rec["type"] == "user"
+        next unless session.first_prompt.nil? && rec["type"] == USER_TYPE
 
         kind, text = classify(rec)
         session.first_prompt = SessionGrep.truncate(text) if kind == "human" && !text.to_s.strip.empty?
@@ -809,6 +814,20 @@ module SessionGrep
   # ---- codex --------------------------------------------------------------
 
   module Codex
+    # Which lines hold messages, in one place: a message is a response_item line whose payload is a
+    # message. event_msg repeats the same messages, so it is skipped (skip?, meta_line?). classify,
+    # message_line? and meta_line? read these
+    ITEM_TYPE = "response_item"
+    DUPLICATE_TYPE = "event_msg"
+    MESSAGE_PAYLOAD = "message"
+    ITEM_MARK = '"type":"response_item"'
+    MESSAGE_MARK = '"type":"message"'
+    # role=user text that codex injected (user_text_kind)
+    META_PREFIXES = [
+      "# AGENTS.md instructions", "<environment_context>", "<user_instructions>",
+      "<turn_aborted>", "<user_shell_command>"
+    ].freeze
+
     module_function
 
     def files(root)
@@ -923,17 +942,13 @@ module SessionGrep
 
     def classify(rec)
       p = rec["payload"].is_a?(Hash) ? rec["payload"] : {}
-      return ["meta", nil] unless rec["type"] == "response_item"
+      return ["meta", nil] unless rec["type"] == ITEM_TYPE
 
       case p["type"]
-      when "message"
+      when MESSAGE_PAYLOAD
         text = text_of(p["content"])
         case p["role"]
-        when "user"
-          return ["meta", text] if SessionGrep.starts_with_any?(text, CODEX_META_PREFIXES)
-          return ["hc", text] if SessionGrep.starts_with_any?(text, HC_PREFIXES)
-
-          ["human", text]
+        when "user" then [SessionGrep.user_text_kind(text, META_PREFIXES), text]
         when "assistant" then ["agent", text]
         else ["meta", text]
         end
@@ -950,12 +965,11 @@ module SessionGrep
     end
 
     def message_line?(line)
-      line.include?('"type":"response_item"') && line.include?('"type":"message"')
+      line.include?(ITEM_MARK) && line.include?(MESSAGE_MARK)
     end
 
-    # event_msg duplicates the same message as response_item, so it is not counted
     def skip?(rec)
-      rec["type"] == "event_msg"
+      rec["type"] == DUPLICATE_TYPE
     end
 
     def fork_origin(_rec)
@@ -967,12 +981,12 @@ module SessionGrep
     end
 
     # Judged from the top-level type, read from the start of the line (codex puts it before payload):
-    # :skip for event_msg, :meta for any type other than response_item, nil (parse it) otherwise
+    # :skip for DUPLICATE_TYPE, :meta for any type other than ITEM_TYPE, nil (parse it) otherwise
     def meta_line?(line)
       type = SessionGrep.top_level_type(line)
-      return nil if type.nil? || type == "response_item"
+      return nil if type.nil? || type == ITEM_TYPE
 
-      type == "event_msg" ? :skip : :meta
+      type == DUPLICATE_TYPE ? :skip : :meta
     end
 
     def read_meta(path, session, root)
@@ -995,7 +1009,7 @@ module SessionGrep
           end
           next
         end
-        next unless rec["type"] == "response_item"
+        next unless rec["type"] == ITEM_TYPE
 
         kind, text = classify(rec)
         if kind == "human" && !text.to_s.strip.empty?
@@ -1010,6 +1024,14 @@ module SessionGrep
 
   module Agy
     UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
+    # Which steps are messages, in one place: classify judges a step by its source (TOOL_* types are
+    # tool steps), and message_line? looks for the same sources, quoted, in a line without parsing it.
+    # Agy injects no user text of its own, so no user text is meta (user_text_kind)
+    USER_SOURCE = "USER_EXPLICIT"
+    MODEL_SOURCE = "MODEL"
+    TOOL_TYPE_PREFIX = "TOOL_"
+    MESSAGE_MARKS = ['"USER_EXPLICIT"', '"MODEL"'].freeze
+    META_PREFIXES = [].freeze
 
     module_function
 
@@ -1199,12 +1221,11 @@ module SessionGrep
 
     def classify(rec)
       text = field_text(rec["content"])
-      return ["tool", text] if rec["type"].to_s.start_with?("TOOL_")
+      return ["tool", text] if rec["type"].to_s.start_with?(TOOL_TYPE_PREFIX)
 
       case rec["source"]
-      when "USER_EXPLICIT"
-        [SessionGrep.starts_with_any?(text, HC_PREFIXES) ? "hc" : "human", text]
-      when "MODEL" then ["agent", text]
+      when USER_SOURCE then [SessionGrep.user_text_kind(text, META_PREFIXES), text]
+      when MODEL_SOURCE then ["agent", text]
       else ["meta", text]
       end
     end
@@ -1222,7 +1243,7 @@ module SessionGrep
     end
 
     def message_line?(line)
-      line.include?('"USER_EXPLICIT"') || line.include?('"MODEL"')
+      MESSAGE_MARKS.any? { |m| line.include?(m) }
     end
 
     def meta_line?(_line)
