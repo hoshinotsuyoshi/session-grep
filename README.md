@@ -19,7 +19,7 @@ It answers "which session was that conversation in?". It also works as a Claude 
 ## Requirements
 
 - [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`)
-- Either the prebuilt binary (macOS arm64, Linux x86_64) or Ruby 3.4 or later (standard library only, no gems)
+- Either the prebuilt binary (macOS arm64, Linux x86_64) or Ruby 4.1 or later (standard library only, no gems)
 - Optional for Antigravity CLI metadata: the `sqlite3` command with `-json` support
 
 ## Install
@@ -92,7 +92,7 @@ ruby test/compare_binary.rb /path/to/session-grep             # same output as t
 ruby test/perf.rb /path/to/session-grep                       # timings; fails if the binary is over 1.5x slower
 ```
 
-Tested with Ruby 3.4.13, 4.0.7 and 4.1.0.
+Tested with Ruby 4.1.0.
 
 ## Release
 

@@ -5,7 +5,7 @@ description: Search past Claude Code, codex and Antigravity CLI (agy) sessions f
 
 # session-grep: search past sessions
 
-`session-grep` (needs rg, and Ruby 3.4+ unless the prebuilt binary is installed) searches Claude Code, codex and Antigravity CLI logs together. The tool is `bin/session-grep` in this repo or the prebuilt binary from a release, and should be on your PATH (see Install in the README). If it isn't found, check `command -v session-grep` and ask the human to install it. `session-grep --version` prints the installed version.
+`session-grep` (needs rg, and Ruby 4.1+ unless the prebuilt binary is installed) searches Claude Code, codex and Antigravity CLI logs together. The tool is `bin/session-grep` in this repo or the prebuilt binary from a release, and should be on your PATH (see Install in the README). If it isn't found, check `command -v session-grep` and ask the human to install it. `session-grep --version` prints the installed version.
 
 ## Usage
 

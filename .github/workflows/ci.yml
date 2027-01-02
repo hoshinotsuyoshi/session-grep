@@ -21,8 +21,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The lowest version the README requires (Ruby 3.4+) and the newer ones. setup-ruby installs the latest patch of each
-        ruby: ["3.4", "4.0", "4.1"]
+        # The lowest version the README requires (Ruby 4.1+). setup-ruby installs its latest patch
+        ruby: ["4.1"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

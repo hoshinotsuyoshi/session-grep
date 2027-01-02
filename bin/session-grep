@@ -3,11 +3,12 @@
 
 # session-grep: search past Claude Code, codex and Antigravity CLI session logs (jsonl) for words and
 # print, per session, what it was about and the command to resume it. The code is in lib/.
-# Requires Ruby 3.4+ (standard library only, no gems) and rg.
+# Requires Ruby 4.1+ (standard library only, no gems) and rg.
 
-if Gem::Version.new(RUBY_VERSION) < Gem::Version.new("3.4")
-  abort "session-grep: requires Ruby 3.4 or later (running #{RUBY_VERSION} #{RbConfig.ruby}). " \
-        "Put a Ruby 3.4+ earlier on your PATH"
+# The Spinel binary skips the check: its RUBY_VERSION is the Ruby version Spinel implements (4.0.x)
+if RUBY_ENGINE != "spinel" && Gem::Version.new(RUBY_VERSION) < Gem::Version.new("4.1")
+  abort "session-grep: requires Ruby 4.1 or later (running #{RUBY_VERSION} #{RbConfig.ruby}). " \
+        "Put a Ruby 4.1+ earlier on your PATH"
 end
 
 require_relative "../lib/session_grep"
