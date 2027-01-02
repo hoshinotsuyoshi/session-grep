@@ -15,7 +15,7 @@ require "time"
 
 module SessionGrep
   # Bump this before tagging a release: the release workflow fails when the tag (vX.Y.Z) differs
-  VERSION = "0.1.8"
+  VERSION = "0.1.9"
   SNIPPET_WIDTH = 160
   VISIBLE_KINDS = %w[human hc agent].freeze
   ALL_KINDS = %w[human hc agent tool thinking meta].freeze

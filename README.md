@@ -57,7 +57,7 @@ session-grep zprofile rbenv --since 2d                   # multiple words are AN
 session-grep --show 1234abcd                             # one session's messages in time order
 session-grep --list --cwd example-app-02 --since 7d      # recent sessions in a directory, no word needed
 session-grep --tool agy maintenance --json               # Antigravity CLI sessions
-session-grep --version                                   # e.g. session-grep 0.1.8
+session-grep --version                                   # e.g. session-grep 0.1.9
 session-grep --help
 ```
 
