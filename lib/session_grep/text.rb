@@ -21,8 +21,11 @@ module SessionGrep
     mod == Agy ? rec["created_at"] : rec["timestamp"]
   end
 
+  # Not a ternary or if/else: from those, Spinel 4586f9b85 made C that did not compile (sp_PtrArray for sp_PolyArray)
   def record_parts(rec, mod)
-    mod == Agy ? Agy.parts(rec) : [mod.classify(rec)]
+    return [mod.classify(rec)] unless mod == Agy
+
+    Agy.parts(rec)
   end
 
   def one_line(str)
